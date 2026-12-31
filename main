@@ -16,6 +16,8 @@ local env = (getgenv and getgenv()) or _G
 if env.Sovereign1Cleanup then
     pcall(env.Sovereign1Cleanup)
 end
+-- a previous run that threw mid-load never registered its cleanup hook
+pcall(function() RunService:UnbindFromRenderStep("Sovereign1") end)
 
 local DEFAULTS = {
     aimbot = true,
@@ -72,6 +74,14 @@ if not parent then
     warn("Sovereign 1: no GUI parent available (run in an executor)")
     return
 end
+
+pcall(function()
+    for _, child in ipairs(parent:GetChildren()) do
+        if child.Name == "Sovereign 1" then
+            child:Destroy()
+        end
+    end
+end)
 
 -- ---------------------------------------------------------------- ocean blue palette
 local COL_DEEP   = Color3.fromRGB(7, 30, 46)
@@ -220,6 +230,7 @@ panel.BackgroundColor3 = COL_PANEL
 panel.BackgroundTransparency = 0.03
 panel.BorderSizePixel = 0
 panel.Active = true
+panel.Visible = false
 panel.ZIndex = 10
 panel.Parent = gui
 do
@@ -322,6 +333,7 @@ do
 end
 
 local controls = {}
+local refreshFocus, refreshAll
 local function registerControl(ctrl)
     ctrl.index = #controls + 1
     table.insert(controls, ctrl)
@@ -334,6 +346,7 @@ local function makeToggle(labelText, key)
     ROW_Y += 32
 
     local hit = Instance.new("TextButton")
+    hit.Name = key .. "Hit"
     hit.BackgroundTransparency = 1
     hit.Text = ""
     hit.Size = UDim2.new(1, -28, 0, 28)
@@ -411,6 +424,7 @@ local function makeSlider(labelText, key, minVal, maxVal, step, unit)
     value.Parent = panel
 
     local track = Instance.new("Frame")
+    track.Name = key .. "Track"
     track.Position = UDim2.fromOffset(30, y + 30)
     track.Size = UDim2.new(1, -60, 0, 8)
     track.BackgroundColor3 = COL_TRACK
@@ -455,6 +469,7 @@ local function makeSlider(labelText, key, minVal, maxVal, step, unit)
     end
 
     local hit = Instance.new("TextButton")
+    hit.Name = key .. "Hit"
     hit.BackgroundTransparency = 1
     hit.Text = ""
     hit.Size = UDim2.new(1, 0, 0, 30)
@@ -462,7 +477,8 @@ local function makeSlider(labelText, key, minVal, maxVal, step, unit)
     hit.ZIndex = 14
     hit.Parent = track
 
-    local ctrl = {
+    local ctrl
+    ctrl = {
         kind = "slider",
         key = key,
         label = labelText,
@@ -542,12 +558,12 @@ statusLabel.TextColor3 = COL_AQUA
 statusLabel.ZIndex = 11
 statusLabel.Parent = panel
 
-local function refreshFocus()
+refreshFocus = function()
     state.focus = math.clamp(state.focus, 1, #controls)
     focusBar.Position = UDim2.fromOffset(14, controls[state.focus].y)
 end
 
-function refreshAll()
+refreshAll = function()
     for _, ctrl in ipairs(controls) do
         if ctrl.kind == "toggle" then
             local val = state[ctrl.key]
@@ -574,16 +590,35 @@ local pendX, pendY = 0, 0
 local padState = {}
 
 local function readGamepad()
-    local ok, list = pcall(function()
-        return UserInputService:GetGamepadState(Enum.UserInputType.Gamepad1)
+    local merged = {}
+    local ok, pads = pcall(function()
+        return UserInputService:GetConnectedGamepads()
     end)
-    padState = (ok and list) or {}
+    local list = (ok and pads and #pads > 0) and pads or { Enum.UserInputType.Gamepad1 }
+    for _, pad in ipairs(list) do
+        local ok2, states = pcall(function()
+            return UserInputService:GetGamepadState(pad)
+        end)
+        if ok2 and states then
+            for _, obj in ipairs(states) do
+                table.insert(merged, obj)
+            end
+        end
+    end
+    padState = merged
 end
 
 local function padDown(key)
     for _, obj in ipairs(padState) do
-        if obj.KeyCode == key and obj.UserInputState == Enum.UserInputState.Begin then
-            return true
+        if obj.KeyCode == key then
+            if obj.UserInputState == Enum.UserInputState.Begin then
+                return true
+            end
+            -- analog triggers hold at Change with pressure in Position.Z
+            if obj.UserInputState == Enum.UserInputState.Change
+                and obj.Position and obj.Position.Z > 0.3 then
+                return true
+            end
         end
     end
     return false
@@ -671,7 +706,6 @@ local keyConn = UserInputService.InputBegan:Connect(function(input)
             navActions.less()
         elseif input.KeyCode == Enum.KeyCode.Right or
                input.KeyCode == Enum.KeyCode.Return or
-               input.KeyCode == Enum.KeyCode.Enter or
                input.KeyCode == Enum.KeyCode.Space then
             navActions.more()
         elseif input.KeyCode == Enum.KeyCode.Escape then
@@ -688,10 +722,10 @@ local PAD_BUTTONS = {
     { name = "Select", code = Enum.KeyCode.ButtonSelect },
     { name = "Y",      code = Enum.KeyCode.ButtonY },
     { name = "B",      code = Enum.KeyCode.ButtonB },
-    { name = "Up",     code = Enum.KeyCode.ButtonDPadUp },
-    { name = "Down",   code = Enum.KeyCode.ButtonDPadDown },
-    { name = "Left",   code = Enum.KeyCode.ButtonDPadLeft },
-    { name = "Right",  code = Enum.KeyCode.ButtonDPadRight },
+    { name = "Up",     code = Enum.KeyCode.DPadUp },
+    { name = "Down",   code = Enum.KeyCode.DPadDown },
+    { name = "Left",   code = Enum.KeyCode.DPadLeft },
+    { name = "Right",  code = Enum.KeyCode.DPadRight },
     { name = "A",      code = Enum.KeyCode.ButtonA },
 }
 
