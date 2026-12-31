@@ -1,0 +1,916 @@
+-- Sovereign 1 — Luau script for Roblox Sovereign
+-- F2 toggles the menu on KBM; Start / Select on gamepad.
+-- Aimbot activates on RMB (KBM) or Right Trigger / Right Bumper (gamepad).
+-- Recoil suppression uses camera-delta minus look-input, so deliberate aiming
+-- passes through while only the weapon's kick is scaled by the two sliders.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then return end
+
+local env = (getgenv and getgenv()) or _G
+if env.Sovereign1Cleanup then
+    pcall(env.Sovereign1Cleanup)
+end
+
+local DEFAULTS = {
+    aimbot = true,
+    esp = true,
+    noRecoil = true,
+    showFov = true,
+    wallCheck = true,
+    teamCheck = true,
+    aimPart = "Head",
+    fov = 150,
+    smooth = 22,
+    vPercent = 100,
+    hPercent = 100,
+}
+
+local state = {}
+for k, v in pairs(DEFAULTS) do
+    state[k] = v
+end
+if type(env.Sovereign1State) == "table" then
+    for k, v in pairs(env.Sovereign1State) do
+        if type(v) == type(DEFAULTS[k]) then state[k] = v end
+    end
+end
+state.visible = false
+state.focus = 1
+state.draggingSlider = nil
+state.draggingPanel = false
+state.aimToggle = false
+env.Sovereign1State = state
+
+local cleanupFns = {}
+local function addCleanup(fn)
+    table.insert(cleanupFns, fn)
+end
+
+-- ---------------------------------------------------------------- GUI parent
+local parent = nil
+do
+    local ok, res = pcall(function()
+        if gethui then return gethui() end
+        return nil
+    end)
+    if ok and res then
+        parent = res
+    else
+        local ok2, res2 = pcall(function()
+            return LocalPlayer:WaitForChild("PlayerGui")
+        end)
+        if ok2 and res2 then parent = res2 end
+    end
+end
+if not parent then
+    warn("Sovereign 1: no GUI parent available (run in an executor)")
+    return
+end
+
+-- ---------------------------------------------------------------- ocean blue palette
+local COL_DEEP   = Color3.fromRGB(7, 30, 46)
+local COL_PANEL  = Color3.fromRGB(10, 46, 68)
+local COL_OCEAN  = Color3.fromRGB(24, 106, 148)
+local COL_AQUA   = Color3.fromRGB(64, 199, 222)
+local COL_FOAM   = Color3.fromRGB(230, 248, 252)
+local COL_MUTED  = Color3.fromRGB(136, 198, 216)
+local COL_TRACK  = Color3.fromRGB(17, 62, 88)
+local COL_INK    = Color3.fromRGB(5, 28, 42)
+local COL_ALERT  = Color3.fromRGB(255, 138, 138)
+
+local function oceanGradient(inst, rotation)
+    local grad = Instance.new("UIGradient")
+    grad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, COL_AQUA),
+        ColorSequenceKeypoint.new(0.55, Color3.fromRGB(126, 224, 236)),
+        ColorSequenceKeypoint.new(1, COL_FOAM),
+    })
+    grad.Rotation = rotation or 0
+    grad.Parent = inst
+    return grad
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "Sovereign 1"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.DisplayOrder = 999
+gui.Parent = parent
+
+-- ---------------------------------------------------------------- FOV circle
+local fovRing = Instance.new("Frame")
+fovRing.Name = "FovRing"
+fovRing.AnchorPoint = Vector2.new(0.5, 0.5)
+fovRing.Position = UDim2.fromScale(0.5, 0.5)
+fovRing.BackgroundTransparency = 1
+fovRing.BorderSizePixel = 0
+fovRing.ZIndex = 2
+fovRing.Parent = gui
+do
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0.5, 0)
+    corner.Parent = fovRing
+    local stroke = Instance.new("UIStroke")
+    stroke.Name = "RingStroke"
+    stroke.Thickness = 1.5
+    stroke.Color = COL_AQUA
+    stroke.Transparency = 0.25
+    stroke.Parent = fovRing
+end
+
+local function refreshFovRing()
+    local d = state.fov * 2
+    fovRing.Size = UDim2.fromOffset(d, d)
+    fovRing.Visible = state.showFov and state.aimbot
+end
+
+-- ---------------------------------------------------------------- ESP container
+local espLayer = Instance.new("Frame")
+espLayer.Name = "ESP"
+espLayer.Size = UDim2.fromScale(1, 1)
+espLayer.BackgroundTransparency = 1
+espLayer.BorderSizePixel = 0
+espLayer.ZIndex = 1
+espLayer.Parent = gui
+
+local espPool = {}
+
+local function createEsp(plr)
+    local holder = Instance.new("Frame")
+    holder.Name = plr.Name
+    holder.Size = UDim2.fromScale(1, 1)
+    holder.BackgroundTransparency = 1
+    holder.BorderSizePixel = 0
+    holder.Visible = false
+    holder.ZIndex = 1
+    holder.Parent = espLayer
+
+    local box = Instance.new("Frame")
+    box.BackgroundTransparency = 1
+    box.BorderSizePixel = 0
+    box.ZIndex = 1
+    box.Parent = holder
+    local boxStroke = Instance.new("UIStroke")
+    boxStroke.Thickness = 1.4
+    boxStroke.Color = COL_AQUA
+    boxStroke.Transparency = 0.15
+    boxStroke.Parent = box
+
+    local name = Instance.new("TextLabel")
+    name.BackgroundTransparency = 1
+    name.Font = Enum.Font.GothamBold
+    name.TextSize = 12
+    name.TextColor3 = COL_FOAM
+    name.TextStrokeTransparency = 0.4
+    name.TextStrokeColor3 = COL_INK
+    name.TextXAlignment = Enum.TextXAlignment.Left
+    name.ZIndex = 2
+    name.Parent = holder
+
+    local dist = Instance.new("TextLabel")
+    dist.BackgroundTransparency = 1
+    dist.Font = Enum.Font.Gotham
+    dist.TextSize = 11
+    dist.TextColor3 = COL_MUTED
+    dist.TextStrokeTransparency = 0.4
+    dist.TextStrokeColor3 = COL_INK
+    dist.TextXAlignment = Enum.TextXAlignment.Left
+    dist.ZIndex = 2
+    dist.Parent = holder
+
+    local hpBg = Instance.new("Frame")
+    hpBg.BackgroundColor3 = COL_DEEP
+    hpBg.BorderSizePixel = 0
+    hpBg.ZIndex = 2
+    hpBg.Parent = holder
+
+    local hpFill = Instance.new("Frame")
+    hpFill.BackgroundColor3 = COL_AQUA
+    hpFill.BorderSizePixel = 0
+    hpFill.ZIndex = 3
+    hpFill.Parent = hpBg
+
+    local entry = { holder = holder, box = box, boxStroke = boxStroke, name = name, dist = dist, hpBg = hpBg, hpFill = hpFill }
+    espPool[plr] = entry
+    return entry
+end
+
+local playerRemovedConn = Players.PlayerRemoving:Connect(function(plr)
+    local entry = espPool[plr]
+    if entry then
+        pcall(function() entry.holder:Destroy() end)
+        espPool[plr] = nil
+    end
+end)
+addCleanup(function() playerRemovedConn:Disconnect() end)
+
+-- ---------------------------------------------------------------- menu panel
+local panel = Instance.new("Frame")
+panel.Name = "Panel"
+panel.Size = UDim2.fromOffset(400, 568)
+panel.Position = UDim2.new(0.5, -200, 0.5, -284)
+panel.BackgroundColor3 = COL_PANEL
+panel.BackgroundTransparency = 0.03
+panel.BorderSizePixel = 0
+panel.Active = true
+panel.ZIndex = 10
+panel.Parent = gui
+do
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 14)
+    corner.Parent = panel
+    local stroke = Instance.new("UIStroke")
+    stroke.Thickness = 1.5
+    stroke.Color = COL_AQUA
+    stroke.Transparency = 0.35
+    stroke.Parent = panel
+    local wash = Instance.new("UIGradient")
+    wash.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, COL_OCEAN),
+        ColorSequenceKeypoint.new(0.35, COL_PANEL),
+        ColorSequenceKeypoint.new(1, COL_DEEP),
+    })
+    wash.Rotation = 90
+    wash.Parent = panel
+end
+
+local title = Instance.new("TextLabel")
+title.Name = "Title"
+title.BackgroundTransparency = 1
+title.Size = UDim2.new(0, 280, 0, 38)
+title.Position = UDim2.fromOffset(20, 12)
+title.Font = Enum.Font.GothamBlack
+title.Text = "SOVEREIGN 1"
+title.TextSize = 26
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextColor3 = COL_FOAM
+title.ZIndex = 11
+title.Parent = panel
+oceanGradient(title, 0)
+
+local sub = Instance.new("TextLabel")
+sub.BackgroundTransparency = 1
+sub.Size = UDim2.new(1, -60, 0, 16)
+sub.Position = UDim2.fromOffset(20, 50)
+sub.Font = Enum.Font.Gotham
+sub.Text = "aimbot  ·  esp  ·  no recoil  ·  F2 to toggle"
+sub.TextSize = 11
+sub.TextXAlignment = Enum.TextXAlignment.Left
+sub.TextColor3 = COL_MUTED
+sub.ZIndex = 11
+sub.Parent = panel
+
+local hideBtn = Instance.new("TextButton")
+hideBtn.BackgroundTransparency = 1
+hideBtn.Size = UDim2.fromOffset(30, 30)
+hideBtn.Position = UDim2.new(1, -38, 0, 14)
+hideBtn.Font = Enum.Font.GothamBold
+hideBtn.Text = "X"
+hideBtn.TextSize = 15
+hideBtn.TextColor3 = COL_MUTED
+hideBtn.AutoButtonColor = false
+hideBtn.ZIndex = 11
+hideBtn.Parent = panel
+hideBtn.MouseEnter:Connect(function() hideBtn.TextColor3 = COL_FOAM end)
+hideBtn.MouseLeave:Connect(function() hideBtn.TextColor3 = COL_MUTED end)
+
+local accent = Instance.new("Frame")
+accent.Size = UDim2.new(1, -40, 0, 2)
+accent.Position = UDim2.fromOffset(20, 72)
+accent.BorderSizePixel = 0
+accent.ZIndex = 11
+accent.Parent = panel
+oceanGradient(accent, 0)
+
+local headerHit = Instance.new("TextButton")
+headerHit.BackgroundTransparency = 1
+headerHit.Text = ""
+headerHit.Size = UDim2.new(1, -72, 0, 72)
+headerHit.ZIndex = 10
+headerHit.Parent = panel
+headerHit.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        state.draggingPanel = true
+    end
+end)
+
+-- row focus highlight
+local focusBar = Instance.new("Frame")
+focusBar.Size = UDim2.new(1, -28, 0, 28)
+focusBar.Position = UDim2.fromOffset(14, 84)
+focusBar.BackgroundColor3 = COL_AQUA
+focusBar.BackgroundTransparency = 0.86
+focusBar.BorderSizePixel = 0
+focusBar.ZIndex = 10
+focusBar.Parent = panel
+do
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 6)
+    c.Parent = focusBar
+    local s = Instance.new("UIStroke")
+    s.Thickness = 1
+    s.Color = COL_AQUA
+    s.Transparency = 0.45
+    s.Parent = focusBar
+end
+
+local controls = {}
+local function registerControl(ctrl)
+    ctrl.index = #controls + 1
+    table.insert(controls, ctrl)
+    return ctrl
+end
+
+local ROW_Y = 84
+local function makeToggle(labelText, key)
+    local y = ROW_Y
+    ROW_Y += 32
+
+    local hit = Instance.new("TextButton")
+    hit.BackgroundTransparency = 1
+    hit.Text = ""
+    hit.Size = UDim2.new(1, -28, 0, 28)
+    hit.Position = UDim2.fromOffset(14, y)
+    hit.ZIndex = 11
+    hit.Parent = panel
+
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.Size = UDim2.new(0, 220, 0, 28)
+    label.Position = UDim2.fromOffset(26, y)
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 12
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.TextColor3 = COL_MUTED
+    label.ZIndex = 12
+    label.Text = labelText
+    label.Parent = panel
+
+    local value = Instance.new("TextLabel")
+    value.BackgroundTransparency = 1
+    value.Size = UDim2.new(0, 120, 0, 28)
+    value.Position = UDim2.new(1, -162, 0, y)
+    value.Font = Enum.Font.GothamBlack
+    value.TextSize = 13
+    value.TextXAlignment = Enum.TextXAlignment.Right
+    value.TextColor3 = COL_AQUA
+    value.ZIndex = 12
+    value.Parent = panel
+
+    local ctrl = {
+        kind = "toggle",
+        key = key,
+        y = y,
+        value = value,
+        toggle = function()
+            state[key] = not state[key]
+            refreshAll()
+        end,
+    }
+    hit.MouseButton1Click:Connect(function()
+        state.focus = ctrl.index
+        refreshFocus()
+        ctrl.toggle()
+    end)
+    return registerControl(ctrl)
+end
+
+local function makeSlider(labelText, key, minVal, maxVal, step, unit)
+    local y = ROW_Y
+    ROW_Y += 52
+
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.Size = UDim2.new(0, 220, 0, 24)
+    label.Position = UDim2.fromOffset(26, y)
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 12
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.TextColor3 = COL_MUTED
+    label.ZIndex = 12
+    label.Text = labelText
+    label.Parent = panel
+
+    local value = Instance.new("TextLabel")
+    value.BackgroundTransparency = 1
+    value.Size = UDim2.new(0, 120, 0, 24)
+    value.Position = UDim2.new(1, -162, 0, y)
+    value.Font = Enum.Font.GothamBlack
+    value.TextSize = 14
+    value.TextXAlignment = Enum.TextXAlignment.Right
+    value.TextColor3 = COL_FOAM
+    value.ZIndex = 12
+    value.Parent = panel
+
+    local track = Instance.new("Frame")
+    track.Position = UDim2.fromOffset(30, y + 30)
+    track.Size = UDim2.new(1, -60, 0, 8)
+    track.BackgroundColor3 = COL_TRACK
+    track.BorderSizePixel = 0
+    track.ZIndex = 11
+    track.Parent = panel
+    do
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(1, 0)
+        c.Parent = track
+    end
+
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.fromScale(0, 1)
+    fill.BackgroundColor3 = COL_AQUA
+    fill.BorderSizePixel = 0
+    fill.ZIndex = 12
+    fill.Parent = track
+    do
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(1, 0)
+        c.Parent = track
+        oceanGradient(fill, 0)
+    end
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.fromOffset(18, 18)
+    knob.AnchorPoint = Vector2.new(0.5, 0.5)
+    knob.Position = UDim2.fromScale(0, 0.5)
+    knob.BackgroundColor3 = COL_FOAM
+    knob.BorderSizePixel = 0
+    knob.ZIndex = 13
+    knob.Parent = track
+    do
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(1, 0)
+        c.Parent = knob
+        local s = Instance.new("UIStroke")
+        s.Thickness = 1.5
+        s.Color = COL_AQUA
+        s.Parent = knob
+    end
+
+    local hit = Instance.new("TextButton")
+    hit.BackgroundTransparency = 1
+    hit.Text = ""
+    hit.Size = UDim2.new(1, 0, 0, 30)
+    hit.Position = UDim2.new(0, 0, 0.5, -15)
+    hit.ZIndex = 14
+    hit.Parent = track
+
+    local ctrl = {
+        kind = "slider",
+        key = key,
+        y = y,
+        min = minVal,
+        max = maxVal,
+        step = step,
+        unit = unit,
+        value = value,
+        fill = fill,
+        knob = knob,
+        track = track,
+        hit = hit,
+        set = function(v)
+            state[key] = math.clamp(math.floor(v / step + 0.5) * step, minVal, maxVal)
+            refreshAll()
+        end,
+        nudge = function(dir)
+            ctrl.set(state[key] + dir * step)
+        end,
+    }
+
+    hit.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            state.focus = ctrl.index
+            state.draggingSlider = key
+            refreshFocus()
+            local mx = (input.UserInputType == Enum.UserInputType.Touch)
+                and input.Position.X or UserInputService:GetMouseLocation().X
+            local width = track.AbsoluteSize.X
+            if width > 0 then
+                local frac = math.clamp((mx - track.AbsolutePosition.X) / width, 0, 1)
+                ctrl.set(minVal + frac * (maxVal - minVal))
+            end
+        end
+    end)
+    registerControl(ctrl)
+    return ctrl
+end
+
+makeToggle("AIMBOT", "aimbot")
+makeToggle("ESP", "esp")
+makeToggle("NO RECOIL", "noRecoil")
+makeToggle("FOV CIRCLE", "showFov")
+makeToggle("WALL CHECK", "wallCheck")
+makeToggle("TEAM CHECK", "teamCheck")
+local partCtrl = makeToggle("AIM PART", "aimPart")
+partCtrl.toggle = function()
+    state.aimPart = (state.aimPart == "Head") and "Torso" or "Head"
+    refreshAll()
+end
+makeSlider("FOV RADIUS", "fov", 30, 500, 10, "px")
+makeSlider("AIM SMOOTH", "smooth", 0, 100, 5, "")
+makeSlider("VERTICAL RECOIL", "vPercent", 0, 100, 5, "%")
+makeSlider("HORIZONTAL RECOIL", "hPercent", 0, 100, 5, "%")
+
+local footer = Instance.new("TextLabel")
+footer.BackgroundTransparency = 1
+footer.Size = UDim2.new(1, -40, 0, 28)
+footer.Position = UDim2.fromOffset(20, 532)
+footer.Font = Enum.Font.Gotham
+footer.Text = "F2 menu  ·  RMB / RT aim  ·  D-pad + A on controller"
+footer.TextSize = 10
+footer.TextXAlignment = Enum.TextXAlignment.Left
+footer.TextColor3 = COL_MUTED
+footer.ZIndex = 11
+footer.Parent = panel
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.BackgroundTransparency = 1
+statusLabel.Size = UDim2.new(1, -40, 0, 16)
+statusLabel.Position = UDim2.fromOffset(20, 550)
+statusLabel.Font = Enum.Font.GothamBold
+statusLabel.TextSize = 10
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextColor3 = COL_AQUA
+statusLabel.ZIndex = 11
+statusLabel.Parent = panel
+
+local function refreshFocus()
+    state.focus = math.clamp(state.focus, 1, #controls)
+    focusBar.Position = UDim2.fromOffset(14, controls[state.focus].y)
+end
+
+function refreshAll()
+    for _, ctrl in ipairs(controls) do
+        if ctrl.kind == "toggle" then
+            local val = state[ctrl.key]
+            if type(val) == "boolean" then
+                ctrl.value.Text = val and "ON" or "OFF"
+                ctrl.value.TextColor3 = val and COL_AQUA or COL_MUTED
+            else
+                ctrl.value.Text = tostring(val):upper()
+                ctrl.value.TextColor3 = COL_FOAM
+            end
+        else
+            ctrl.value.Text = tostring(state[ctrl.key]) .. ctrl.unit
+            local frac = (state[ctrl.key] - ctrl.min) / (ctrl.max - ctrl.min)
+            ctrl.fill.Size = UDim2.fromScale(frac, 1)
+            ctrl.knob.Position = UDim2.fromScale(frac, 0.5)
+        end
+    end
+    refreshFocus()
+    refreshFovRing()
+end
+
+-- ---------------------------------------------------------------- input state
+local pendX, pendY = 0, 0
+local function isGamepadDown(key)
+    local ok, list = pcall(function()
+        return UserInputService:GetGamepadState(Enum.UserInputType.Gamepad1)
+    end)
+    if not ok or not list then return false end
+    for _, obj in ipairs(list) do
+        if obj.KeyCode == key and obj.UserInputState == Enum.UserInputState.Begin then
+            return true
+        end
+    end
+    return false
+end
+
+local function getGamepadLook()
+    local ok, list = pcall(function()
+        return UserInputService:GetGamepadState(Enum.UserInputType.Gamepad1)
+    end)
+    if not ok or not list then return 0, 0 end
+    for _, obj in ipairs(list) do
+        if obj.KeyCode == Enum.KeyCode.Thumbstick2 then
+            local p = obj.Position
+            -- deadzone kills stick drift feeding the recoil learner
+            local x = (math.abs(p.X) > 0.12) and p.X or 0
+            local y = (math.abs(p.Y) > 0.12) and p.Y or 0
+            return x, y
+        end
+    end
+    return 0, 0
+end
+
+local mouseMoveConn = UserInputService.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement then
+        pendX = pendX + input.Delta.X
+        pendY = pendY + input.Delta.Y
+    end
+    if state.visible and state.draggingSlider and
+        (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local mx = (input.UserInputType == Enum.UserInputType.Touch)
+            and input.Position.X or UserInputService:GetMouseLocation().X
+        for _, ctrl in ipairs(controls) do
+            if ctrl.kind == "slider" and ctrl.key == state.draggingSlider then
+                local w = ctrl.track.AbsoluteSize.X
+                if w > 0 then
+                    local frac = math.clamp((mx - ctrl.track.AbsolutePosition.X) / w, 0, 1)
+                    ctrl.set(ctrl.min + frac * (ctrl.max - ctrl.min))
+                end
+                break
+            end
+        end
+    elseif state.draggingPanel and input.UserInputType == Enum.UserInputType.MouseMovement then
+        local p = panel.Position
+        panel.Position = UDim2.new(p.X.Scale, p.X.Offset + input.Delta.X, p.Y.Scale, p.Y.Offset + input.Delta.Y)
+    end
+end)
+addCleanup(function() mouseMoveConn:Disconnect() end)
+
+local mouseUpConn = UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        state.draggingSlider = nil
+        state.draggingPanel = false
+    end
+end)
+addCleanup(function() mouseUpConn:Disconnect() end)
+
+local keyConn = UserInputService.InputBegan:Connect(function(input)
+    if input.KeyCode == Enum.KeyCode.F2 or
+       input.KeyCode == Enum.KeyCode.ButtonStart or
+       input.KeyCode == Enum.KeyCode.ButtonSelect then
+        state.visible = not state.visible
+        gui.Enabled = true
+        panel.Visible = state.visible
+        refreshFocus()
+    elseif input.KeyCode == Enum.KeyCode.F3 or input.KeyCode == Enum.KeyCode.ButtonY then
+        state.aimToggle = not state.aimToggle
+    elseif state.visible and input.KeyCode == Enum.KeyCode.ButtonB then
+        state.visible = false
+        panel.Visible = false
+    elseif state.visible then
+        if input.KeyCode == Enum.KeyCode.ButtonDPadUp then
+            state.focus = state.focus - 1
+            refreshFocus()
+        elseif input.KeyCode == Enum.KeyCode.ButtonDPadDown then
+            state.focus = state.focus + 1
+            refreshFocus()
+        elseif input.KeyCode == Enum.KeyCode.ButtonDPadLeft then
+            local ctrl = controls[state.focus]
+            if ctrl.kind == "slider" then ctrl.nudge(-1) else ctrl.toggle() end
+        elseif input.KeyCode == Enum.KeyCode.ButtonDPadRight then
+            local ctrl = controls[state.focus]
+            if ctrl.kind == "slider" then ctrl.nudge(1) else ctrl.toggle() end
+        elseif input.KeyCode == Enum.KeyCode.ButtonA then
+            local ctrl = controls[state.focus]
+            if ctrl.kind == "slider" then ctrl.nudge(1) else ctrl.toggle() end
+        end
+    end
+end)
+addCleanup(function() keyConn:Disconnect() end)
+
+hideBtn.MouseButton1Click:Connect(function()
+    state.visible = false
+    panel.Visible = false
+end)
+
+-- ---------------------------------------------------------------- targeting
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function getAimPart(char)
+    if not char then return nil end
+    local part
+    if state.aimPart == "Head" then
+        part = char:FindFirstChild("Head")
+    else
+        part = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+    end
+    return part or char:FindFirstChild("HumanoidRootPart")
+end
+
+local function isVisible(cam, aimPos, targetChar, origin)
+    local delta = aimPos - origin
+    local dist = delta.Magnitude
+    if dist < 0.01 then return true end
+    local myChar = LocalPlayer.Character
+    rayParams.FilterDescendantsInstances = myChar and { myChar } or {}
+    local hit = Workspace:Raycast(origin, delta, rayParams)
+    if not hit then return true end
+    if hit.Instance:FindFirstAncestorOfClass("Model") == targetChar then return true end
+    return (hit.Position - origin).Magnitude >= dist - 0.5
+end
+
+local function findTarget(cam)
+    local center = cam.ViewportSize * 0.5
+    local origin = cam.CFrame.Position
+    local best, bestDist = nil, state.fov
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr == LocalPlayer then continue end
+        local char = plr.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then continue end
+        if state.teamCheck and plr.Team and LocalPlayer.Team and plr.Team == LocalPlayer.Team then continue end
+        local part = getAimPart(char)
+        if not part then continue end
+        local screen, inFront = cam:WorldToScreenPoint(part.Position)
+        if not inFront then continue end
+        local dx, dy = screen.X - center.X, screen.Y - center.Y
+        local d = math.sqrt(dx * dx + dy * dy)
+        if d > bestDist then continue end
+        if state.wallCheck and not isVisible(cam, part.Position, char, origin) then continue end
+        bestDist = d
+        best = { position = part.Position, player = plr, char = char }
+    end
+    return best
+end
+
+-- ---------------------------------------------------------------- main render loop
+do
+    local lastPitch, lastYaw = nil, nil
+    local lookPitch, lookYaw = nil, nil
+    local LOOK_DEFAULT = 0.0025
+    local LOOK_MIN, LOOK_MAX = 0.0002, 0.02
+    local LIMIT = 1.45
+    local JUMP = 0.6
+
+    local function updateEsp(cam)
+        local vp = cam.ViewportSize
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr == LocalPlayer then
+                local e = espPool[plr]
+                if e then e.holder.Visible = false end
+                continue
+            end
+            local char = plr.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local alive = hum and hum.Health > 0
+            local entry = espPool[plr] or createEsp(plr)
+            if not state.esp or not alive or not char then
+                entry.holder.Visible = false
+                continue
+            end
+            if state.teamCheck and plr.Team and LocalPlayer.Team and plr.Team == LocalPlayer.Team then
+                entry.holder.Visible = false
+                continue
+            end
+            local cf, size = char:GetBoundingBox()
+            local half = size * 0.5
+            local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+            local allFront = true
+            for sx = -1, 1, 2 do
+                for sy = -1, 1, 2 do
+                    for sz = -1, 1, 2 do
+                        local world = cf * Vector3.new(sx * half.X, sy * half.Y, sz * half.Z)
+                        local sp, inFront = cam:WorldToScreenPoint(world)
+                        if not inFront then allFront = false end
+                        if sp.X < minX then minX = sp.X end
+                        if sp.X > maxX then maxX = sp.X end
+                        if sp.Y < minY then minY = sp.Y end
+                        if sp.Y > maxY then maxY = sp.Y end
+                    end
+                end
+            end
+            if not allFront or maxX < 0 or minX > vp.X or maxY < 0 or minY > vp.Y then
+                entry.holder.Visible = false
+                continue
+            end
+            minX, minY = math.max(0, minX), math.max(0, minY)
+            maxX, maxY = math.min(vp.X, maxX), math.min(vp.Y, maxY)
+            local w, h = maxX - minX, maxY - minY
+            if w < 4 or h < 4 then
+                entry.holder.Visible = false
+                continue
+            end
+            entry.holder.Visible = true
+            entry.box.Position = UDim2.fromOffset(minX, minY)
+            entry.box.Size = UDim2.fromOffset(w, h)
+
+            local distStuds = (cf.Position - cam.CFrame.Position).Magnitude
+            entry.name.Text = plr.Name
+            entry.name.Position = UDim2.fromOffset(minX, math.max(0, minY - 16))
+            entry.dist.Text = tostring(math.floor(distStuds + 0.5)) .. "m"
+            entry.dist.Position = UDim2.fromOffset(minX, math.min(vp.Y - 14, maxY + 2))
+
+            entry.hpBg.Position = UDim2.fromOffset(math.max(0, minX - 8), minY)
+            entry.hpBg.Size = UDim2.fromOffset(4, h)
+            local frac = math.clamp(hum.Health / math.max(1, hum.MaxHealth), 0, 1)
+            entry.hpFill.Size = UDim2.new(1, 0, frac, 0)
+            entry.hpFill.Position = UDim2.new(0, 0, 1 - frac, 0)
+            local aimPart = getAimPart(char)
+            local blocked = state.wallCheck and aimPart
+                and not isVisible(cam, aimPart.Position, char, cam.CFrame.Position)
+            entry.hpFill.BackgroundColor3 = blocked and COL_ALERT or COL_AQUA
+        end
+    end
+
+    local function onRender(dt)
+        local cam = Workspace.CurrentCamera
+        if not cam then
+            lastPitch, lastYaw = nil, nil
+            pendX, pendY = 0, 0
+            return
+        end
+
+        local gsx, gsy = getGamepadLook()
+        local mx = pendX + gsx * 900 * dt
+        -- stick up is +Y while mouse up is -Delta.Y; invert to share one learner
+        local my = pendY - gsy * 900 * dt
+        pendX, pendY = 0, 0
+
+        local padAim = isGamepadDown(Enum.KeyCode.ButtonR2) or isGamepadDown(Enum.KeyCode.ButtonR3)
+        local padFire = padAim or isGamepadDown(Enum.KeyCode.ButtonL2)
+        local kbmAim = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+        local kbmFire = kbmAim or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+        local aimActive = kbmAim or padAim or state.aimToggle
+        local firing = state.noRecoil and (state.vPercent > 0 or state.hPercent > 0)
+            and (kbmFire or padFire)
+
+        local cf = cam.CFrame
+        local rx, ry, rz = cf:ToOrientation()
+        local yawDelta = lastYaw and math.atan2(math.sin(ry - lastYaw), math.cos(ry - lastYaw)) or 0
+        local pitchDelta = lastPitch and (rx - lastPitch) or 0
+
+        if math.abs(rx) > LIMIT or lastPitch == nil or lastYaw == nil
+            or math.abs(pitchDelta) > JUMP or math.abs(yawDelta) > JUMP then
+            lastPitch, lastYaw = rx, ry
+        elseif not firing then
+            local myIntent, mxIntent = -my, -mx
+            if myIntent * pitchDelta > 0 and math.abs(my) > 2 then
+                local gain = pitchDelta / myIntent
+                if gain >= LOOK_MIN and gain <= LOOK_MAX then
+                    lookPitch = lookPitch and (lookPitch * 0.9 + gain * 0.1) or gain
+                end
+            end
+            if mxIntent * yawDelta > 0 and math.abs(mx) > 2 then
+                local gain = yawDelta / mxIntent
+                if gain >= LOOK_MIN and gain <= LOOK_MAX then
+                    lookYaw = lookYaw and (lookYaw * 0.9 + gain * 0.1) or gain
+                end
+            end
+            lastPitch, lastYaw = rx, ry
+        else
+            local gainPitch = lookPitch or LOOK_DEFAULT
+            local gainYaw = lookYaw or LOOK_DEFAULT
+            local newRx, newRy = rx, ry
+            if state.vPercent > 0 then
+                local pitchKick = pitchDelta - (-my * gainPitch)
+                if pitchKick > 0 then
+                    newRx = rx - pitchKick * (state.vPercent / 100)
+                end
+            end
+            if state.hPercent > 0 then
+                local yawKick = yawDelta - (-mx * gainYaw)
+                if math.abs(yawKick) > 1e-5 then
+                    newRy = ry - yawKick * (state.hPercent / 100)
+                end
+            end
+            if newRx ~= rx or newRy ~= ry then
+                cam.CFrame = CFrame.new(cf.Position) * CFrame.fromOrientation(newRx, newRy, rz)
+            end
+            lastPitch, lastYaw = newRx, newRy
+        end
+
+        local target = nil
+        if state.aimbot and aimActive then
+            target = findTarget(cam)
+            if target then
+                local desired = CFrame.lookAt(cam.CFrame.Position, target.position)
+                local rxT, ryT = desired:ToOrientation()
+                local curRx, curRy, curRz = cam.CFrame:ToOrientation()
+                local dyaw = math.atan2(math.sin(ryT - curRy), math.cos(ryT - curRy))
+                local dpitch = rxT - curRx
+                local responsiveness = 1 / (1 + state.smooth * 0.08)
+                local alpha = (state.smooth == 0) and 1 or (1 - math.exp(-dt * 60 * responsiveness))
+                local newRx = math.clamp(curRx + dpitch * alpha, -LIMIT, LIMIT)
+                local newRy = curRy + dyaw * alpha
+                cam.CFrame = CFrame.new(cam.CFrame.Position) * CFrame.fromOrientation(newRx, newRy, curRz)
+                lastPitch, lastYaw = newRx, newRy
+            end
+        end
+
+        updateEsp(cam)
+        statusLabel.Text = target
+            and ("LOCK: " .. target.player.Name)
+            or (state.aimbot and "SCANNING" or "AIMBOT OFF")
+        statusLabel.TextColor3 = target and COL_FOAM or COL_AQUA
+    end
+
+    RunService:BindToRenderStep("Sovereign1", Enum.RenderPriority.Camera.Value + 1, onRender)
+    addCleanup(function() pcall(function() RunService:UnbindFromRenderStep("Sovereign1") end) end)
+end
+
+-- ---------------------------------------------------------------- cleanup hook
+env.Sovereign1Cleanup = function()
+    for _, fn in ipairs(cleanupFns) do
+        pcall(fn)
+    end
+    cleanupFns = {}
+    for plr, entry in pairs(espPool) do
+        pcall(function() entry.holder:Destroy() end)
+        espPool[plr] = nil
+    end
+    pcall(function() gui:Destroy() end)
+    env.Sovereign1Cleanup = nil
+end
+
+panel.Visible = state.visible
+refreshAll()
