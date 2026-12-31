@@ -166,6 +166,20 @@ local function findAnchor(model)
     return nil
 end
 
+-- Fit the 3D box to the rig's real bounding box, expressed relative to the anchor part
+-- so it follows the body as the rig animates.
+local function fitBox(box, anchor, model)
+    local ok, bcf, bsize = pcall(function()
+        local cf, size = model:GetBoundingBox()
+        return cf, size
+    end)
+    if not ok or not bcf or not bsize then return end
+    if bsize.Magnitude < 0.01 then return end
+    box.Adornee = anchor
+    box.Size = bsize + Vector3.new(0.4, 0.4, 0.4)
+    box.CFrame = anchor.CFrame:Inverse() * bcf
+end
+
 -- Full-model Highlight (the 31-part cap is a myth; the real cap is 255 instances).
 -- Plus a 3D AlwaysOnTop box on the body part: Highlight goes stale when the game
 -- rebuilds rig parts, the adornment keeps rendering regardless.
@@ -187,14 +201,13 @@ local function createCham(model)
     if anchor then
         local box = Instance.new("BoxHandleAdornment")
         box.Name = "Sovereign1Box"
-        box.Adornee = anchor
         box.AlwaysOnTop = true
         box.Color3 = COL_AQUA
         box.Transparency = 0.35
         box.ZIndex = 5
-        box.Size = Vector3.new(3.2, 4.6, 3.2)
         box.Visible = false
         box.Parent = Workspace
+        fitBox(box, anchor, model)
         entry.box = box
     end
     chamPool[model] = entry
@@ -949,8 +962,12 @@ do
     local JUMP = 0.6
 
     local lastError = nil
+    local chamFitClock = 1
 
-    local function updateChams()
+    local function updateChams(dt)
+        chamFitClock += dt
+        local refit = chamFitClock >= 0.25
+        if refit then chamFitClock = 0 end
         local shown = 0
         for _, t in ipairs(liveTargets) do
             local model = t.model
@@ -958,9 +975,15 @@ do
             local entry = chamPool[model] or createCham(model)
             local hl = entry.highlight
             local box = entry.box
-            if box and (box.Adornee == nil or box.Adornee.Parent == nil) then
-                local newAnchor = findAnchor(model)
-                if newAnchor then box.Adornee = newAnchor end
+            if box then
+                local anchor = box.Adornee
+                if anchor == nil or anchor.Parent == nil then
+                    anchor = findAnchor(model)
+                end
+                if anchor then
+                    if box.Adornee ~= anchor then box.Adornee = anchor end
+                    if refit then fitBox(box, anchor, model) end
+                end
             end
             local eligible = state.esp and model.Parent ~= nil
                 and ((hum == nil) or hum.Health > 0)
@@ -1083,7 +1106,7 @@ do
         local aimHeld = (okR and r1 == true)
         local okA, a1 = pcall(updateAimbot, cam, dt, aimHeld)
         local target = (okA and a1) or nil
-        local okE, e1 = pcall(updateChams)
+        local okE, e1 = pcall(updateChams, dt)
         local shown = (okE and e1) or 0
 
         if not okR then
