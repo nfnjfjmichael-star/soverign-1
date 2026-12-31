@@ -1,6 +1,6 @@
 -- Sovereign 1 — Luau script for Roblox Sovereign
 -- F2 toggles the menu on KBM; Start / Select on gamepad.
--- Aimbot activates on RMB (KBM) or Right Trigger / Right Bumper (gamepad).
+-- Aimbot activates on RMB (KBM) or L2 / LT (gamepad).
 -- Recoil suppression uses camera-delta minus look-input, so deliberate aiming
 -- passes through while only the weapon's kick is scaled by the two sliders.
 
@@ -143,105 +143,37 @@ local function refreshFovRing()
     fovRing.Visible = state.showFov and state.aimbot
 end
 
--- ---------------------------------------------------------------- ESP container
-local espLayer = Instance.new("Frame")
-espLayer.Name = "ESP"
-espLayer.Size = UDim2.fromScale(1, 1)
-espLayer.BackgroundTransparency = 1
-espLayer.BorderSizePixel = 0
-espLayer.ZIndex = 1
-espLayer.Parent = gui
+-- ---------------------------------------------------------------- chams (highlight ESP)
+local chamPool = {}
 
-local espPool = {}
-
-local function destroyEsp(model)
-    local entry = espPool[model]
-    if not entry then return end
-    espPool[model] = nil
-    pcall(function() entry.holder:Destroy() end)
-    pcall(function() entry.highlight:Destroy() end)
+local function destroyCham(model)
+    local hl = chamPool[model]
+    if not hl then return end
+    chamPool[model] = nil
+    pcall(function() hl:Destroy() end)
 end
 
-local function createEsp(model)
-    local holder = Instance.new("Frame")
-    holder.Name = model.Name
-    holder.Size = UDim2.fromScale(1, 1)
-    holder.BackgroundTransparency = 1
-    holder.BorderSizePixel = 0
-    holder.Visible = false
-    holder.ZIndex = 1
-    holder.Parent = espLayer
-
-    local box = Instance.new("Frame")
-    box.BackgroundTransparency = 1
-    box.BorderSizePixel = 0
-    box.ZIndex = 1
-    box.Parent = holder
-    local boxStroke = Instance.new("UIStroke")
-    boxStroke.Thickness = 1.4
-    boxStroke.Color = COL_AQUA
-    boxStroke.Transparency = 0.15
-    boxStroke.Parent = box
-
-    local name = Instance.new("TextLabel")
-    name.BackgroundTransparency = 1
-    name.Font = Enum.Font.GothamBold
-    name.TextSize = 12
-    name.TextColor3 = COL_FOAM
-    name.TextStrokeTransparency = 0.4
-    name.TextStrokeColor3 = COL_INK
-    name.TextXAlignment = Enum.TextXAlignment.Left
-    name.ZIndex = 2
-    name.Parent = holder
-
-    local dist = Instance.new("TextLabel")
-    dist.BackgroundTransparency = 1
-    dist.Font = Enum.Font.Gotham
-    dist.TextSize = 11
-    dist.TextColor3 = COL_MUTED
-    dist.TextStrokeTransparency = 0.4
-    dist.TextStrokeColor3 = COL_INK
-    dist.TextXAlignment = Enum.TextXAlignment.Left
-    dist.ZIndex = 2
-    dist.Parent = holder
-
-    local hpBg = Instance.new("Frame")
-    hpBg.BackgroundColor3 = COL_DEEP
-    hpBg.BorderSizePixel = 0
-    hpBg.ZIndex = 2
-    hpBg.Parent = holder
-
-    local hpFill = Instance.new("Frame")
-    hpFill.BackgroundColor3 = COL_AQUA
-    hpFill.BorderSizePixel = 0
-    hpFill.ZIndex = 3
-    hpFill.Parent = hpBg
-
-    -- glow through walls; survives parts the game hides with LocalTransparencyModifier
-    local highlight = Instance.new("Highlight")
-    highlight.Name = "Sovereign1HL"
-    highlight.FillColor = COL_AQUA
-    highlight.OutlineColor = COL_AQUA
-    highlight.FillTransparency = 0.6
-    highlight.OutlineTransparency = 0.05
-    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-    highlight.Adornee = model
-    highlight.Enabled = false
-    highlight.Parent = Workspace
-
-    local entry = {
-        holder = holder, box = box, boxStroke = boxStroke, name = name, dist = dist,
-        hpBg = hpBg, hpFill = hpFill, highlight = highlight,
-    }
-    espPool[model] = entry
-    return entry
+-- glow through walls; survives parts the game hides with LocalTransparencyModifier
+local function createCham(model)
+    local hl = Instance.new("Highlight")
+    hl.Name = "Sovereign1HL"
+    hl.FillColor = COL_AQUA
+    hl.OutlineColor = COL_AQUA
+    hl.FillTransparency = 0.55
+    hl.OutlineTransparency = 0.05
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.Adornee = model
+    hl.Enabled = false
+    hl.Parent = Workspace
+    chamPool[model] = hl
+    return hl
 end
 
 -- ---------------------------------------------------------------- menu panel
 local panel = Instance.new("Frame")
 panel.Name = "Panel"
 panel.Size = UDim2.fromOffset(400, 568)
--- docked left so the screen centre (FOV ring, ESP boxes) stays visible with the menu open
+-- docked left so the screen centre (FOV ring, enemies) stays visible with the menu open
 panel.Position = UDim2.new(0, 24, 0.5, -284)
 panel.BackgroundColor3 = COL_PANEL
 panel.BackgroundTransparency = 0.03
@@ -557,7 +489,7 @@ footer.BackgroundTransparency = 1
 footer.Size = UDim2.new(1, -40, 0, 28)
 footer.Position = UDim2.fromOffset(20, 532)
 footer.Font = Enum.Font.Gotham
-footer.Text = "F2 menu  ·  arrows + Enter  ·  RMB / RT aim  ·  D-pad + A"
+footer.Text = "F2 menu  ·  arrows + Enter  ·  RMB / L2 aim  ·  D-pad + A"
 footer.TextSize = 10
 footer.TextXAlignment = Enum.TextXAlignment.Left
 footer.TextColor3 = COL_MUTED
@@ -884,9 +816,9 @@ local function scanTargets()
     end
     liveTargets = list
 
-    for model in pairs(espPool) do
+    for model in pairs(chamPool) do
         if not found[model] then
-            destroyEsp(model)
+            destroyCham(model)
         end
     end
 end
@@ -964,78 +896,22 @@ do
 
     local lastError = nil
 
-    local function updateEsp(cam)
-        local vp = cam.ViewportSize
+    local function updateChams()
         local shown = 0
         for _, t in ipairs(liveTargets) do
             local model = t.model
             local hum = t.hum
-            local entry = espPool[model] or createEsp(model)
+            local hl = chamPool[model] or createCham(model)
             local eligible = state.esp and model.Parent ~= nil
                 and ((hum == nil) or hum.Health > 0)
                 and not (state.teamCheck and t.owner and t.owner.Team and LocalPlayer.Team
                     and t.owner.Team == LocalPlayer.Team)
-            if not eligible then
-                entry.holder.Visible = false
-                if entry.highlight.Enabled then entry.highlight.Enabled = false end
-                continue
+            if eligible then
+                if not hl.Enabled then hl.Enabled = true end
+                shown += 1
+            elseif hl.Enabled then
+                hl.Enabled = false
             end
-            local cf, size = model:GetBoundingBox()
-            local half = size * 0.5
-            local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
-            local allFront = true
-            for sx = -1, 1, 2 do
-                for sy = -1, 1, 2 do
-                    for sz = -1, 1, 2 do
-                        local world = cf * Vector3.new(sx * half.X, sy * half.Y, sz * half.Z)
-                        local sp, inFront = cam:WorldToScreenPoint(world)
-                        if not inFront then allFront = false end
-                        if sp.X < minX then minX = sp.X end
-                        if sp.X > maxX then maxX = sp.X end
-                        if sp.Y < minY then minY = sp.Y end
-                        if sp.Y > maxY then maxY = sp.Y end
-                    end
-                end
-            end
-            if not allFront or maxX < 0 or minX > vp.X or maxY < 0 or minY > vp.Y then
-                entry.holder.Visible = false
-                if entry.highlight.Enabled then entry.highlight.Enabled = false end
-                continue
-            end
-            minX, minY = math.max(0, minX), math.max(0, minY)
-            maxX, maxY = math.min(vp.X, maxX), math.min(vp.Y, maxY)
-            local w, h = maxX - minX, maxY - minY
-            if w < 4 or h < 4 then
-                entry.holder.Visible = false
-                if entry.highlight.Enabled then entry.highlight.Enabled = false end
-                continue
-            end
-            entry.holder.Visible = true
-            if not entry.highlight.Enabled then entry.highlight.Enabled = true end
-            shown += 1
-            entry.box.Position = UDim2.fromOffset(minX, minY)
-            entry.box.Size = UDim2.fromOffset(w, h)
-
-            local distStuds = (cf.Position - cam.CFrame.Position).Magnitude
-            entry.name.Text = t.label
-            entry.name.Position = UDim2.fromOffset(minX, math.max(0, minY - 16))
-            entry.dist.Text = tostring(math.floor(distStuds + 0.5)) .. "m"
-            entry.dist.Position = UDim2.fromOffset(minX, math.min(vp.Y - 14, maxY + 2))
-
-            entry.hpBg.Position = UDim2.fromOffset(math.max(0, minX - 8), minY)
-            entry.hpBg.Size = UDim2.fromOffset(4, h)
-            if hum then
-                local frac = math.clamp(hum.Health / math.max(1, hum.MaxHealth), 0, 1)
-                entry.hpFill.Size = UDim2.new(1, 0, frac, 0)
-                entry.hpFill.Position = UDim2.new(0, 0, 1 - frac, 0)
-            else
-                entry.hpFill.Size = UDim2.new(1, 0, 1, 0)
-                entry.hpFill.Position = UDim2.new(0, 0, 0, 0)
-            end
-            local aimPart = getAimPart(model)
-            local blocked = state.wallCheck and aimPart
-                and not isVisible(cam, aimPart.Position, model, cam.CFrame.Position)
-            entry.hpFill.BackgroundColor3 = blocked and COL_ALERT or COL_AQUA
         end
         return shown
     end
@@ -1047,8 +923,9 @@ do
         local my = pendY - gsy * 900 * dt
         pendX, pendY = 0, 0
 
-        local padAim = padDown(Enum.KeyCode.ButtonR2) or padDown(Enum.KeyCode.ButtonR3)
-        local padFire = padAim or padDown(Enum.KeyCode.ButtonL2)
+        -- controller aim is L2 / LT; R2 stays fire for recoil suppression
+        local padAim = padDown(Enum.KeyCode.ButtonL2)
+        local padFire = padAim or padDown(Enum.KeyCode.ButtonR2)
         local kbmAim = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
         local kbmFire = kbmAim or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
         local firing = state.noRecoil and (state.vPercent > 0 or state.hPercent > 0)
@@ -1148,7 +1025,7 @@ do
         local aimHeld = (okR and r1 == true)
         local okA, a1 = pcall(updateAimbot, cam, dt, aimHeld)
         local target = (okA and a1) or nil
-        local okE, e1 = pcall(updateEsp, cam)
+        local okE, e1 = pcall(updateChams)
         local shown = (okE and e1) or 0
 
         if not okR then
@@ -1188,8 +1065,8 @@ env.Sovereign1Cleanup = function()
         pcall(fn)
     end
     cleanupFns = {}
-    for model in pairs(espPool) do
-        destroyEsp(model)
+    for model in pairs(chamPool) do
+        destroyCham(model)
     end
     pcall(function() gui:Destroy() end)
     env.Sovereign1Cleanup = nil
