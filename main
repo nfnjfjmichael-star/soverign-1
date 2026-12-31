@@ -145,26 +145,17 @@ end
 
 -- ---------------------------------------------------------------- chams (highlight ESP)
 local chamPool = {}
--- Roblox silently refuses to render a Highlight whose Adornee has more than 31 parts
-local CHAM_MAX_MODEL_PARTS = 31
 
 local function destroyCham(model)
     local entry = chamPool[model]
     if not entry then return end
     chamPool[model] = nil
     if entry.highlight then pcall(function() entry.highlight:Destroy() end) end
-end
-
-local function countBaseParts(model)
-    local n = 0
-    for _, d in ipairs(model:GetDescendants()) do
-        if d:IsA("BasePart") then n += 1 end
-    end
-    return n
+    if entry.box then pcall(function() entry.box:Destroy() end) end
 end
 
 local function findAnchor(model)
-    for _, wanted in ipairs({ "Head", "HumanoidRootPart", "UpperTorso", "Torso" }) do
+    for _, wanted in ipairs({ "HumanoidRootPart", "UpperTorso", "Torso", "Head" }) do
         for _, d in ipairs(model:GetChildren()) do
             if d.Name == wanted and d:IsA("BasePart") then return d end
         end
@@ -175,26 +166,36 @@ local function findAnchor(model)
     return nil
 end
 
--- glow through walls; survives parts the game hides with LocalTransparencyModifier
+-- Full-model Highlight (the 31-part cap is a myth; the real cap is 255 instances).
+-- Plus a 3D AlwaysOnTop box on the body part: Highlight goes stale when the game
+-- rebuilds rig parts, the adornment keeps rendering regardless.
 local function createCham(model)
-    local entry = { highlight = nil }
-    local adornee = model
-    if countBaseParts(model) > CHAM_MAX_MODEL_PARTS then
-        -- too many parts for a model-wide Highlight: glow the head only
-        adornee = findAnchor(model)
-    end
-    if adornee then
-        local hl = Instance.new("Highlight")
-        hl.Name = "Sovereign1HL"
-        hl.FillColor = COL_AQUA
-        hl.OutlineColor = COL_AQUA
-        hl.FillTransparency = 0.55
-        hl.OutlineTransparency = 0.05
-        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-        hl.Adornee = adornee
-        hl.Enabled = false
-        hl.Parent = Workspace
-        entry.highlight = hl
+    local entry = { highlight = nil, box = nil }
+    local hl = Instance.new("Highlight")
+    hl.Name = "Sovereign1HL"
+    hl.FillColor = COL_AQUA
+    hl.OutlineColor = COL_AQUA
+    hl.FillTransparency = 0.55
+    hl.OutlineTransparency = 0.05
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    hl.Adornee = model
+    hl.Enabled = false
+    hl.Parent = Workspace
+    entry.highlight = hl
+
+    local anchor = findAnchor(model)
+    if anchor then
+        local box = Instance.new("BoxHandleAdornment")
+        box.Name = "Sovereign1Box"
+        box.Adornee = anchor
+        box.AlwaysOnTop = true
+        box.Color3 = COL_AQUA
+        box.Transparency = 0.35
+        box.ZIndex = 5
+        box.Size = Vector3.new(3.2, 4.6, 3.2)
+        box.Visible = false
+        box.Parent = Workspace
+        entry.box = box
     end
     chamPool[model] = entry
     return entry
@@ -780,11 +781,13 @@ local function getAimPart(model)
     return nil
 end
 
--- A character rig: Humanoid or HumanoidRootPart present
+-- A character rig: standard (Humanoid / HumanoidRootPart) or custom (Head + torso)
 local function looksLikeCharacter(model)
     if not model or not model:IsA("Model") then return false end
-    return model:FindFirstChildOfClass("Humanoid") ~= nil
-        or model:FindFirstChild("HumanoidRootPart") ~= nil
+    if model:FindFirstChildOfClass("Humanoid") then return true end
+    if model:FindFirstChild("HumanoidRootPart") then return true end
+    return model:FindFirstChild("Head") ~= nil
+        and (model:FindFirstChild("UpperTorso") ~= nil or model:FindFirstChild("Torso") ~= nil)
 end
 
 -- The game does not always keep enemy rigs on Player.Character, culls rigs in and out
@@ -795,7 +798,7 @@ local targetMap = {}
 local scanQueue = { Workspace }
 local scanHead = 1
 local queuedContainers = { [Workspace] = true }
-local SCAN_PER_FRAME = 48
+local SCAN_PER_FRAME = 96
 
 local function registerRig(model)
     if targetMap[model] then return end
@@ -954,15 +957,22 @@ do
             local hum = t.hum
             local entry = chamPool[model] or createCham(model)
             local hl = entry.highlight
+            local box = entry.box
+            if box and (box.Adornee == nil or box.Adornee.Parent == nil) then
+                local newAnchor = findAnchor(model)
+                if newAnchor then box.Adornee = newAnchor end
+            end
             local eligible = state.esp and model.Parent ~= nil
                 and ((hum == nil) or hum.Health > 0)
                 and not (state.teamCheck and t.owner and t.owner.Team and LocalPlayer.Team
                     and t.owner.Team == LocalPlayer.Team)
             if eligible then
                 if hl and not hl.Enabled then hl.Enabled = true end
+                if box and not box.Visible then box.Visible = true end
                 shown += 1
-            elseif hl and hl.Enabled then
-                hl.Enabled = false
+            else
+                if hl and hl.Enabled then hl.Enabled = false end
+                if box and box.Visible then box.Visible = false end
             end
         end
         return shown
