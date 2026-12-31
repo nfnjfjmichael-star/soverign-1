@@ -20,12 +20,13 @@ end
 pcall(function() RunService:UnbindFromRenderStep("Sovereign1") end)
 
 local DEFAULTS = {
+    version = 2,
     aimbot = true,
     esp = true,
     noRecoil = true,
     showFov = false,
     wallCheck = true,
-    teamCheck = true,
+    teamCheck = false,
     aimPart = "Head",
     fov = 150,
     smooth = 22,
@@ -37,7 +38,8 @@ local state = {}
 for k, v in pairs(DEFAULTS) do
     state[k] = v
 end
-if type(env.Sovereign1State) == "table" then
+-- only inherit settings from a matching state version; old runs left stale toggles
+if type(env.Sovereign1State) == "table" and env.Sovereign1State.version == DEFAULTS.version then
     for k, v in pairs(env.Sovereign1State) do
         if k ~= "showFov" and type(v) == type(DEFAULTS[k]) then state[k] = v end
     end
@@ -129,9 +131,9 @@ do
     corner.Parent = fovRing
     local stroke = Instance.new("UIStroke")
     stroke.Name = "RingStroke"
-    stroke.Thickness = 1.5
+    stroke.Thickness = 2
     stroke.Color = COL_AQUA
-    stroke.Transparency = 0.25
+    stroke.Transparency = 0.12
     stroke.Parent = fovRing
 end
 
@@ -225,7 +227,8 @@ addCleanup(function() playerRemovedConn:Disconnect() end)
 local panel = Instance.new("Frame")
 panel.Name = "Panel"
 panel.Size = UDim2.fromOffset(400, 568)
-panel.Position = UDim2.new(0.5, -200, 0.5, -284)
+-- docked left so the screen centre (FOV ring, ESP boxes) stays visible with the menu open
+panel.Position = UDim2.new(0, 24, 0.5, -284)
 panel.BackgroundColor3 = COL_PANEL
 panel.BackgroundTransparency = 0.03
 panel.BorderSizePixel = 0
@@ -778,30 +781,55 @@ local function getAimPart(char)
     return part or char:FindFirstChild("HumanoidRootPart")
 end
 
+-- Walks the ray past viewmodel parts, non-colliding geometry and invisible blockers.
+-- A hit only counts as cover when it is solid, opaque, and not part of the target.
 local function isVisible(cam, aimPos, targetChar, origin)
     local delta = aimPos - origin
-    local dist = delta.Magnitude
-    if dist < 0.01 then return true end
+    local total = delta.Magnitude
+    if total < 0.01 then return true end
+    local unit = delta.Unit
     local myChar = LocalPlayer.Character
     rayParams.FilterDescendantsInstances = myChar and { myChar } or {}
-    local hit = Workspace:Raycast(origin, delta, rayParams)
-    if not hit then return true end
-    if hit.Instance:FindFirstAncestorOfClass("Model") == targetChar then return true end
-    return (hit.Position - origin).Magnitude >= dist - 0.5
+    local start = origin
+    local traveled = 0
+    for _ = 1, 6 do
+        local remain = total - traveled
+        if remain <= 0.05 then return true end
+        local hit = Workspace:Raycast(start, unit * remain, rayParams)
+        if not hit then return true end
+        local inst = hit.Instance
+        if not inst then return true end
+        if inst == targetChar or inst:FindFirstAncestorOfClass("Model") == targetChar then
+            return true
+        end
+        local skip = inst.Transparency >= 0.9
+            or inst.CanCollide == false
+            or (cam ~= nil and inst:IsDescendantOf(cam))
+        if not skip then
+            return false
+        end
+        local step = hit.Distance + 0.05
+        traveled += step
+        start += unit * step
+    end
+    return true
 end
 
 local function findTarget(cam)
     local center = cam.ViewportSize * 0.5
     local origin = cam.CFrame.Position
     local best, bestDist = nil, state.fov
+    local candidates = 0
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr == LocalPlayer then continue end
         local char = plr.Character
-        local hum = char and char:FindFirstChildOfClass("Humanoid")
-        if not hum or hum.Health <= 0 then continue end
+        if not char then continue end
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum and hum.Health <= 0 then continue end
         if state.teamCheck and plr.Team and LocalPlayer.Team and plr.Team == LocalPlayer.Team then continue end
         local part = getAimPart(char)
         if not part then continue end
+        candidates += 1
         local screen, inFront = cam:WorldToScreenPoint(part.Position)
         if not inFront then continue end
         local dx, dy = screen.X - center.X, screen.Y - center.Y
@@ -811,7 +839,7 @@ local function findTarget(cam)
         bestDist = d
         best = { position = part.Position, player = plr, char = char }
     end
-    return best
+    return best, candidates
 end
 
 -- ---------------------------------------------------------------- main render loop
@@ -823,8 +851,11 @@ do
     local LIMIT = 1.45
     local JUMP = 0.6
 
+    local lastError = nil
+
     local function updateEsp(cam)
         local vp = cam.ViewportSize
+        local shown = 0
         for _, plr in ipairs(Players:GetPlayers()) do
             if plr == LocalPlayer then
                 local e = espPool[plr]
@@ -833,7 +864,8 @@ do
             end
             local char = plr.Character
             local hum = char and char:FindFirstChildOfClass("Humanoid")
-            local alive = hum and hum.Health > 0
+            -- rigs without a Humanoid are still targetable; dead ones are not
+            local alive = (hum == nil) or hum.Health > 0
             local entry = espPool[plr] or createEsp(plr)
             if not state.esp or not alive or not char then
                 entry.holder.Visible = false
@@ -872,6 +904,7 @@ do
                 continue
             end
             entry.holder.Visible = true
+            shown += 1
             entry.box.Position = UDim2.fromOffset(minX, minY)
             entry.box.Size = UDim2.fromOffset(w, h)
 
@@ -883,27 +916,23 @@ do
 
             entry.hpBg.Position = UDim2.fromOffset(math.max(0, minX - 8), minY)
             entry.hpBg.Size = UDim2.fromOffset(4, h)
-            local frac = math.clamp(hum.Health / math.max(1, hum.MaxHealth), 0, 1)
-            entry.hpFill.Size = UDim2.new(1, 0, frac, 0)
-            entry.hpFill.Position = UDim2.new(0, 0, 1 - frac, 0)
+            if hum then
+                local frac = math.clamp(hum.Health / math.max(1, hum.MaxHealth), 0, 1)
+                entry.hpFill.Size = UDim2.new(1, 0, frac, 0)
+                entry.hpFill.Position = UDim2.new(0, 0, 1 - frac, 0)
+            else
+                entry.hpFill.Size = UDim2.new(1, 0, 1, 0)
+                entry.hpFill.Position = UDim2.new(0, 0, 0, 0)
+            end
             local aimPart = getAimPart(char)
             local blocked = state.wallCheck and aimPart
                 and not isVisible(cam, aimPart.Position, char, cam.CFrame.Position)
             entry.hpFill.BackgroundColor3 = blocked and COL_ALERT or COL_AQUA
         end
+        return shown
     end
 
-    local function onRender(dt)
-        local cam = Workspace.CurrentCamera
-        if not cam then
-            lastPitch, lastYaw = nil, nil
-            pendX, pendY = 0, 0
-            return
-        end
-
-        readGamepad()
-        pollGamepadMenu()
-
+    local function updateRecoil(cam, dt)
         local gsx, gsy = padLook()
         local mx = pendX + gsx * 900 * dt
         -- stick up is +Y while mouse up is -Delta.Y; invert to share one learner
@@ -914,7 +943,6 @@ do
         local padFire = padAim or padDown(Enum.KeyCode.ButtonL2)
         local kbmAim = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
         local kbmFire = kbmAim or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
-        local aimActive = kbmAim or padAim or state.aimToggle
         local firing = state.noRecoil and (state.vPercent > 0 or state.hPercent > 0)
             and (kbmFire or padFire)
 
@@ -963,37 +991,77 @@ do
             lastPitch, lastYaw = newRx, newRy
         end
 
-        local target = nil
-        if state.aimbot and aimActive then
-            target = findTarget(cam)
-            if target then
-                local desired = CFrame.lookAt(cam.CFrame.Position, target.position)
-                local rxT, ryT = desired:ToOrientation()
-                local curRx, curRy, curRz = cam.CFrame:ToOrientation()
-                local dyaw = math.atan2(math.sin(ryT - curRy), math.cos(ryT - curRy))
-                local dpitch = rxT - curRx
-                local responsiveness = 1 / (1 + state.smooth * 0.08)
-                local alpha = (state.smooth == 0) and 1 or (1 - math.exp(-dt * 60 * responsiveness))
-                local newRx = math.clamp(curRx + dpitch * alpha, -LIMIT, LIMIT)
-                local newRy = curRy + dyaw * alpha
-                cam.CFrame = CFrame.new(cam.CFrame.Position) * CFrame.fromOrientation(newRx, newRy, curRz)
-                lastPitch, lastYaw = newRx, newRy
-            end
+        return kbmAim or padAim
+    end
+
+    local function updateAimbot(cam, dt, aimHeld)
+        if not (state.aimbot and (aimHeld or state.aimToggle)) then
+            return nil, 0
+        end
+        local target, candidates = findTarget(cam)
+        if not target then
+            return nil, candidates
+        end
+        local desired = CFrame.lookAt(cam.CFrame.Position, target.position)
+        local rxT, ryT = desired:ToOrientation()
+        local curRx, curRy, curRz = cam.CFrame:ToOrientation()
+        local dyaw = math.atan2(math.sin(ryT - curRy), math.cos(ryT - curRy))
+        local dpitch = rxT - curRx
+        local responsiveness = 1 / (1 + state.smooth * 0.08)
+        local alpha = (state.smooth == 0) and 1 or (1 - math.exp(-dt * 60 * responsiveness))
+        local newRx = math.clamp(curRx + dpitch * alpha, -LIMIT, LIMIT)
+        local newRy = curRy + dyaw * alpha
+        cam.CFrame = CFrame.new(cam.CFrame.Position) * CFrame.fromOrientation(newRx, newRy, curRz)
+        lastPitch, lastYaw = newRx, newRy
+        return target, candidates
+    end
+
+    local function onRender(dt)
+        local cam = Workspace.CurrentCamera
+        if not cam then
+            lastPitch, lastYaw = nil, nil
+            pendX, pendY = 0, 0
+            return
         end
 
-        updateEsp(cam)
-        if state.visible then
-            statusLabel.Text = "FOCUS: " .. controls[state.focus].label
+        readGamepad()
+        pollGamepadMenu()
+
+        -- each stage isolated: a throw in one never starves the others
+        local okR, r1 = pcall(updateRecoil, cam, dt)
+        local aimHeld = (okR and r1 == true)
+        local okA, a1, a2 = pcall(updateAimbot, cam, dt, aimHeld)
+        local target = (okA and a1) or nil
+        local candidates = (okA and a2) or 0
+        local okE, e1 = pcall(updateEsp, cam)
+        local shown = (okE and e1) or 0
+
+        if not okR then
+            lastError = tostring(r1)
+        elseif not okA then
+            lastError = tostring(a1)
+        elseif not okE then
+            lastError = tostring(e1)
+        else
+            lastError = nil
+        end
+
+        if lastError then
+            statusLabel.Text = "ERR: " .. string.sub(lastError, 1, 46)
+            statusLabel.TextColor3 = COL_ALERT
+        elseif state.visible then
+            statusLabel.Text = string.format("FOCUS: %s  P:%d E:%d", controls[state.focus].label, candidates, shown)
             statusLabel.TextColor3 = COL_FOAM
         else
-            statusLabel.Text = target
-                and ("LOCK: " .. target.player.Name)
+            local base = target and ("LOCK: " .. target.player.Name)
                 or (state.aimbot and "SCANNING" or "AIMBOT OFF")
+            statusLabel.Text = string.format("%s  P:%d E:%d", base, candidates, shown)
             statusLabel.TextColor3 = target and COL_FOAM or COL_AQUA
         end
     end
 
-    RunService:BindToRenderStep("Sovereign1", Enum.RenderPriority.Camera.Value + 1, onRender)
+    -- Last priority: run after the game's own first-person camera script writes its CFrame
+    RunService:BindToRenderStep("Sovereign1", Enum.RenderPriority.Last.Value, onRender)
     addCleanup(function() pcall(function() RunService:UnbindFromRenderStep("Sovereign1") end) end)
 end
 
