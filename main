@@ -154,9 +154,17 @@ espLayer.Parent = gui
 
 local espPool = {}
 
-local function createEsp(plr)
+local function destroyEsp(model)
+    local entry = espPool[model]
+    if not entry then return end
+    espPool[model] = nil
+    pcall(function() entry.holder:Destroy() end)
+    pcall(function() entry.highlight:Destroy() end)
+end
+
+local function createEsp(model)
     local holder = Instance.new("Frame")
-    holder.Name = plr.Name
+    holder.Name = model.Name
     holder.Size = UDim2.fromScale(1, 1)
     holder.BackgroundTransparency = 1
     holder.BorderSizePixel = 0
@@ -209,19 +217,25 @@ local function createEsp(plr)
     hpFill.ZIndex = 3
     hpFill.Parent = hpBg
 
-    local entry = { holder = holder, box = box, boxStroke = boxStroke, name = name, dist = dist, hpBg = hpBg, hpFill = hpFill }
-    espPool[plr] = entry
+    -- glow through walls; survives parts the game hides with LocalTransparencyModifier
+    local highlight = Instance.new("Highlight")
+    highlight.Name = "Sovereign1HL"
+    highlight.FillColor = COL_AQUA
+    highlight.OutlineColor = COL_AQUA
+    highlight.FillTransparency = 0.6
+    highlight.OutlineTransparency = 0.05
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.Adornee = model
+    highlight.Enabled = false
+    highlight.Parent = Workspace
+
+    local entry = {
+        holder = holder, box = box, boxStroke = boxStroke, name = name, dist = dist,
+        hpBg = hpBg, hpFill = hpFill, highlight = highlight,
+    }
+    espPool[model] = entry
     return entry
 end
-
-local playerRemovedConn = Players.PlayerRemoving:Connect(function(plr)
-    local entry = espPool[plr]
-    if entry then
-        pcall(function() entry.holder:Destroy() end)
-        espPool[plr] = nil
-    end
-end)
-addCleanup(function() playerRemovedConn:Disconnect() end)
 
 -- ---------------------------------------------------------------- menu panel
 local panel = Instance.new("Frame")
@@ -551,6 +565,7 @@ footer.ZIndex = 11
 footer.Parent = panel
 
 local statusLabel = Instance.new("TextLabel")
+statusLabel.Name = "Status"
 statusLabel.BackgroundTransparency = 1
 statusLabel.Size = UDim2.new(1, -40, 0, 16)
 statusLabel.Position = UDim2.fromOffset(20, 550)
@@ -770,15 +785,110 @@ end)
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
 
-local function getAimPart(char)
-    if not char then return nil end
-    local part
-    if state.aimPart == "Head" then
-        part = char:FindFirstChild("Head")
-    else
-        part = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")
+local function findBasePart(model, wantedName)
+    for _, d in ipairs(model:GetChildren()) do
+        if d.Name == wantedName and d:IsA("BasePart") then
+            return d
+        end
     end
-    return part or char:FindFirstChild("HumanoidRootPart")
+    return nil
+end
+
+local function getAimPart(model)
+    if not model then return nil end
+    if state.aimPart == "Head" then
+        local head = findBasePart(model, "Head")
+        if head then return head end
+    else
+        local torso = findBasePart(model, "UpperTorso") or findBasePart(model, "Torso")
+        if torso then return torso end
+    end
+    local fallback = findBasePart(model, "Head")
+        or findBasePart(model, "UpperTorso")
+        or findBasePart(model, "Torso")
+        or findBasePart(model, "HumanoidRootPart")
+        or findBasePart(model, "RootPart")
+    if fallback then return fallback end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if hum and hum.RootPart then return hum.RootPart end
+    for _, d in ipairs(model:GetChildren()) do
+        if d:IsA("BasePart") then return d end
+    end
+    return nil
+end
+
+-- A character rig: Humanoid or HumanoidRootPart present
+local function looksLikeCharacter(model)
+    if not model or not model:IsA("Model") then return false end
+    return model:FindFirstChildOfClass("Humanoid") ~= nil
+        or model:FindFirstChild("HumanoidRootPart") ~= nil
+end
+
+-- The game does not always keep enemy rigs on Player.Character. Walk Workspace for
+-- any humanoid rig, player-owned or not, so targets are found either way.
+local liveTargets = {}
+local scanClock = 1
+
+local function scanTargets()
+    local found = {}
+    local seen = {}
+    local myChar = LocalPlayer.Character
+    local budget = 3000
+
+    local function consider(model)
+        if seen[model] then return end
+        seen[model] = true
+        if model == myChar then return end
+        if myChar and model:IsDescendantOf(myChar) then return end
+        local camObj = Workspace.CurrentCamera
+        if camObj and model:IsDescendantOf(camObj) then return end
+        if not looksLikeCharacter(model) then return end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        if hum and hum.Health <= 0 then return end
+        local owner = Players:GetPlayerFromCharacter(model)
+        if owner == LocalPlayer then return end
+        found[model] = {
+            model = model,
+            hum = hum,
+            owner = owner,
+            label = owner and owner.Name or model.Name,
+        }
+    end
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character then
+            consider(plr.Character)
+        end
+    end
+
+    local function walk(container, depth)
+        if depth > 3 or budget <= 0 then return end
+        local ok, kids = pcall(function() return container:GetChildren() end)
+        if not ok or not kids then return end
+        for _, child in ipairs(kids) do
+            if budget <= 0 then return end
+            budget -= 1
+            if child:IsA("Model") then
+                consider(child)
+            end
+            if child:IsA("Model") or child:IsA("Folder") then
+                walk(child, depth + 1)
+            end
+        end
+    end
+    walk(Workspace, 1)
+
+    local list = {}
+    for _, t in pairs(found) do
+        list[#list + 1] = t
+    end
+    liveTargets = list
+
+    for model in pairs(espPool) do
+        if not found[model] then
+            destroyEsp(model)
+        end
+    end
 end
 
 -- Walks the ray past viewmodel parts, non-colliding geometry and invisible blockers.
@@ -820,14 +930,15 @@ local function findTarget(cam)
     local origin = cam.CFrame.Position
     local best, bestDist = nil, state.fov
     local candidates = 0
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr == LocalPlayer then continue end
-        local char = plr.Character
-        if not char then continue end
-        local hum = char:FindFirstChildOfClass("Humanoid")
-        if hum and hum.Health <= 0 then continue end
-        if state.teamCheck and plr.Team and LocalPlayer.Team and plr.Team == LocalPlayer.Team then continue end
-        local part = getAimPart(char)
+    for _, t in ipairs(liveTargets) do
+        local model = t.model
+        if model.Parent == nil then continue end
+        if t.hum and t.hum.Health <= 0 then continue end
+        if state.teamCheck and t.owner and t.owner.Team and LocalPlayer.Team
+            and t.owner.Team == LocalPlayer.Team then
+            continue
+        end
+        local part = getAimPart(model)
         if not part then continue end
         candidates += 1
         local screen, inFront = cam:WorldToScreenPoint(part.Position)
@@ -835,9 +946,9 @@ local function findTarget(cam)
         local dx, dy = screen.X - center.X, screen.Y - center.Y
         local d = math.sqrt(dx * dx + dy * dy)
         if d > bestDist then continue end
-        if state.wallCheck and not isVisible(cam, part.Position, char, origin) then continue end
+        if state.wallCheck and not isVisible(cam, part.Position, model, origin) then continue end
         bestDist = d
-        best = { position = part.Position, player = plr, char = char }
+        best = { position = part.Position, player = t.owner, char = model, label = t.label }
     end
     return best, candidates
 end
@@ -856,26 +967,20 @@ do
     local function updateEsp(cam)
         local vp = cam.ViewportSize
         local shown = 0
-        for _, plr in ipairs(Players:GetPlayers()) do
-            if plr == LocalPlayer then
-                local e = espPool[plr]
-                if e then e.holder.Visible = false end
-                continue
-            end
-            local char = plr.Character
-            local hum = char and char:FindFirstChildOfClass("Humanoid")
-            -- rigs without a Humanoid are still targetable; dead ones are not
-            local alive = (hum == nil) or hum.Health > 0
-            local entry = espPool[plr] or createEsp(plr)
-            if not state.esp or not alive or not char then
+        for _, t in ipairs(liveTargets) do
+            local model = t.model
+            local hum = t.hum
+            local entry = espPool[model] or createEsp(model)
+            local eligible = state.esp and model.Parent ~= nil
+                and ((hum == nil) or hum.Health > 0)
+                and not (state.teamCheck and t.owner and t.owner.Team and LocalPlayer.Team
+                    and t.owner.Team == LocalPlayer.Team)
+            if not eligible then
                 entry.holder.Visible = false
+                if entry.highlight.Enabled then entry.highlight.Enabled = false end
                 continue
             end
-            if state.teamCheck and plr.Team and LocalPlayer.Team and plr.Team == LocalPlayer.Team then
-                entry.holder.Visible = false
-                continue
-            end
-            local cf, size = char:GetBoundingBox()
+            local cf, size = model:GetBoundingBox()
             local half = size * 0.5
             local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
             local allFront = true
@@ -894,6 +999,7 @@ do
             end
             if not allFront or maxX < 0 or minX > vp.X or maxY < 0 or minY > vp.Y then
                 entry.holder.Visible = false
+                if entry.highlight.Enabled then entry.highlight.Enabled = false end
                 continue
             end
             minX, minY = math.max(0, minX), math.max(0, minY)
@@ -901,15 +1007,17 @@ do
             local w, h = maxX - minX, maxY - minY
             if w < 4 or h < 4 then
                 entry.holder.Visible = false
+                if entry.highlight.Enabled then entry.highlight.Enabled = false end
                 continue
             end
             entry.holder.Visible = true
+            if not entry.highlight.Enabled then entry.highlight.Enabled = true end
             shown += 1
             entry.box.Position = UDim2.fromOffset(minX, minY)
             entry.box.Size = UDim2.fromOffset(w, h)
 
             local distStuds = (cf.Position - cam.CFrame.Position).Magnitude
-            entry.name.Text = plr.Name
+            entry.name.Text = t.label
             entry.name.Position = UDim2.fromOffset(minX, math.max(0, minY - 16))
             entry.dist.Text = tostring(math.floor(distStuds + 0.5)) .. "m"
             entry.dist.Position = UDim2.fromOffset(minX, math.min(vp.Y - 14, maxY + 2))
@@ -924,9 +1032,9 @@ do
                 entry.hpFill.Size = UDim2.new(1, 0, 1, 0)
                 entry.hpFill.Position = UDim2.new(0, 0, 0, 0)
             end
-            local aimPart = getAimPart(char)
+            local aimPart = getAimPart(model)
             local blocked = state.wallCheck and aimPart
-                and not isVisible(cam, aimPart.Position, char, cam.CFrame.Position)
+                and not isVisible(cam, aimPart.Position, model, cam.CFrame.Position)
             entry.hpFill.BackgroundColor3 = blocked and COL_ALERT or COL_AQUA
         end
         return shown
@@ -1027,12 +1135,19 @@ do
         readGamepad()
         pollGamepadMenu()
 
+        scanClock += dt
+        local scanErr = nil
+        if scanClock >= 0.35 then
+            scanClock = 0
+            local okS, errS = pcall(scanTargets)
+            if not okS then scanErr = tostring(errS) end
+        end
+
         -- each stage isolated: a throw in one never starves the others
         local okR, r1 = pcall(updateRecoil, cam, dt)
         local aimHeld = (okR and r1 == true)
-        local okA, a1, a2 = pcall(updateAimbot, cam, dt, aimHeld)
+        local okA, a1 = pcall(updateAimbot, cam, dt, aimHeld)
         local target = (okA and a1) or nil
-        local candidates = (okA and a2) or 0
         local okE, e1 = pcall(updateEsp, cam)
         local shown = (okE and e1) or 0
 
@@ -1042,6 +1157,8 @@ do
             lastError = tostring(a1)
         elseif not okE then
             lastError = tostring(e1)
+        elseif scanErr then
+            lastError = scanErr
         else
             lastError = nil
         end
@@ -1050,12 +1167,12 @@ do
             statusLabel.Text = "ERR: " .. string.sub(lastError, 1, 46)
             statusLabel.TextColor3 = COL_ALERT
         elseif state.visible then
-            statusLabel.Text = string.format("FOCUS: %s  P:%d E:%d", controls[state.focus].label, candidates, shown)
+            statusLabel.Text = string.format("FOCUS: %s  T:%d E:%d", controls[state.focus].label, #liveTargets, shown)
             statusLabel.TextColor3 = COL_FOAM
         else
-            local base = target and ("LOCK: " .. target.player.Name)
+            local base = target and ("LOCK: " .. target.label)
                 or (state.aimbot and "SCANNING" or "AIMBOT OFF")
-            statusLabel.Text = string.format("%s  P:%d E:%d", base, candidates, shown)
+            statusLabel.Text = string.format("%s  T:%d E:%d", base, #liveTargets, shown)
             statusLabel.TextColor3 = target and COL_FOAM or COL_AQUA
         end
     end
@@ -1071,9 +1188,8 @@ env.Sovereign1Cleanup = function()
         pcall(fn)
     end
     cleanupFns = {}
-    for plr, entry in pairs(espPool) do
-        pcall(function() entry.holder:Destroy() end)
-        espPool[plr] = nil
+    for model in pairs(espPool) do
+        destroyEsp(model)
     end
     pcall(function() gui:Destroy() end)
     env.Sovereign1Cleanup = nil
