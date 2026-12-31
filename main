@@ -145,28 +145,59 @@ end
 
 -- ---------------------------------------------------------------- chams (highlight ESP)
 local chamPool = {}
+-- Roblox silently refuses to render a Highlight whose Adornee has more than 31 parts
+local CHAM_MAX_MODEL_PARTS = 31
 
 local function destroyCham(model)
-    local hl = chamPool[model]
-    if not hl then return end
+    local entry = chamPool[model]
+    if not entry then return end
     chamPool[model] = nil
-    pcall(function() hl:Destroy() end)
+    if entry.highlight then pcall(function() entry.highlight:Destroy() end) end
+end
+
+local function countBaseParts(model)
+    local n = 0
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") then n += 1 end
+    end
+    return n
+end
+
+local function findAnchor(model)
+    for _, wanted in ipairs({ "Head", "HumanoidRootPart", "UpperTorso", "Torso" }) do
+        for _, d in ipairs(model:GetChildren()) do
+            if d.Name == wanted and d:IsA("BasePart") then return d end
+        end
+    end
+    for _, d in ipairs(model:GetChildren()) do
+        if d:IsA("BasePart") then return d end
+    end
+    return nil
 end
 
 -- glow through walls; survives parts the game hides with LocalTransparencyModifier
 local function createCham(model)
-    local hl = Instance.new("Highlight")
-    hl.Name = "Sovereign1HL"
-    hl.FillColor = COL_AQUA
-    hl.OutlineColor = COL_AQUA
-    hl.FillTransparency = 0.55
-    hl.OutlineTransparency = 0.05
-    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-    hl.Adornee = model
-    hl.Enabled = false
-    hl.Parent = Workspace
-    chamPool[model] = hl
-    return hl
+    local entry = { highlight = nil }
+    local adornee = model
+    if countBaseParts(model) > CHAM_MAX_MODEL_PARTS then
+        -- too many parts for a model-wide Highlight: glow the head only
+        adornee = findAnchor(model)
+    end
+    if adornee then
+        local hl = Instance.new("Highlight")
+        hl.Name = "Sovereign1HL"
+        hl.FillColor = COL_AQUA
+        hl.OutlineColor = COL_AQUA
+        hl.FillTransparency = 0.55
+        hl.OutlineTransparency = 0.05
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.Adornee = adornee
+        hl.Enabled = false
+        hl.Parent = Workspace
+        entry.highlight = hl
+    end
+    chamPool[model] = entry
+    return entry
 end
 
 -- ---------------------------------------------------------------- menu panel
@@ -756,72 +787,92 @@ local function looksLikeCharacter(model)
         or model:FindFirstChild("HumanoidRootPart") ~= nil
 end
 
--- The game does not always keep enemy rigs on Player.Character. Walk Workspace for
--- any humanoid rig, player-owned or not, so targets are found either way.
+-- The game does not always keep enemy rigs on Player.Character, culls rigs in and out
+-- of the workspace, and the map can hold thousands of containers. So keep a live rig
+-- map fed by a bounded round-robin walk that never gives up, plus DescendantAdded.
 local liveTargets = {}
-local scanClock = 1
+local targetMap = {}
+local scanQueue = { Workspace }
+local scanHead = 1
+local queuedContainers = { [Workspace] = true }
+local SCAN_PER_FRAME = 48
 
-local function scanTargets()
-    local found = {}
-    local seen = {}
+local function registerRig(model)
+    if targetMap[model] then return end
+    if not looksLikeCharacter(model) then return end
+    if not model:IsDescendantOf(Workspace) then return end
     local myChar = LocalPlayer.Character
-    local budget = 3000
+    if model == myChar then return end
+    if myChar and model:IsDescendantOf(myChar) then return end
+    local camObj = Workspace.CurrentCamera
+    if camObj and model:IsDescendantOf(camObj) then return end
+    local owner = Players:GetPlayerFromCharacter(model)
+    if owner == LocalPlayer then return end
+    targetMap[model] = {
+        model = model,
+        hum = model:FindFirstChildOfClass("Humanoid"),
+        owner = owner,
+        label = owner and owner.Name or model.Name,
+    }
+end
 
-    local function consider(model)
-        if seen[model] then return end
-        seen[model] = true
-        if model == myChar then return end
-        if myChar and model:IsDescendantOf(myChar) then return end
-        local camObj = Workspace.CurrentCamera
-        if camObj and model:IsDescendantOf(camObj) then return end
-        if not looksLikeCharacter(model) then return end
-        local hum = model:FindFirstChildOfClass("Humanoid")
-        if hum and hum.Health <= 0 then return end
-        local owner = Players:GetPlayerFromCharacter(model)
-        if owner == LocalPlayer then return end
-        found[model] = {
-            model = model,
-            hum = hum,
-            owner = owner,
-            label = owner and owner.Name or model.Name,
-        }
-    end
-
+local function scanTick()
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LocalPlayer and plr.Character then
-            consider(plr.Character)
+            registerRig(plr.Character)
         end
     end
 
-    local function walk(container, depth)
-        if depth > 3 or budget <= 0 then return end
-        local ok, kids = pcall(function() return container:GetChildren() end)
-        if not ok or not kids then return end
-        for _, child in ipairs(kids) do
-            if budget <= 0 then return end
-            budget -= 1
-            if child:IsA("Model") then
-                consider(child)
-            end
-            if child:IsA("Model") or child:IsA("Folder") then
-                walk(child, depth + 1)
+    local budget = SCAN_PER_FRAME
+    while budget > 0 and scanHead <= #scanQueue do
+        local container = scanQueue[scanHead]
+        scanHead += 1
+        budget -= 1
+        if container == Workspace or (container and container:IsDescendantOf(Workspace)) then
+            local ok, kids = pcall(function() return container:GetChildren() end)
+            if ok and kids then
+                for _, child in ipairs(kids) do
+                    if child:IsA("Model") and looksLikeCharacter(child) then
+                        registerRig(child)
+                    elseif (child:IsA("Model") or child:IsA("Folder")) and not queuedContainers[child] then
+                        queuedContainers[child] = true
+                        scanQueue[#scanQueue + 1] = child
+                    end
+                end
             end
         end
     end
-    walk(Workspace, 1)
+    if scanHead > #scanQueue then
+        -- one full pass done; start again so moved or respawned rigs get re-read
+        scanQueue = { Workspace }
+        scanHead = 1
+        queuedContainers = { [Workspace] = true }
+    end
 
     local list = {}
-    for _, t in pairs(found) do
-        list[#list + 1] = t
-    end
-    liveTargets = list
-
-    for model in pairs(chamPool) do
-        if not found[model] then
+    for model, t in pairs(targetMap) do
+        if model:IsDescendantOf(Workspace) then
+            if not t.hum or t.hum.Parent == nil then
+                t.hum = model:FindFirstChildOfClass("Humanoid")
+            end
+            list[#list + 1] = t
+        else
+            targetMap[model] = nil
             destroyCham(model)
         end
     end
+    liveTargets = list
 end
+
+local addedConn = Workspace.DescendantAdded:Connect(function(desc)
+    if desc:IsA("Model") then
+        registerRig(desc)
+    elseif desc:IsA("Humanoid") then
+        local model = desc.Parent
+        if model and model:IsA("Model") then registerRig(model) end
+    end
+end)
+addCleanup(function() addedConn:Disconnect() end)
 
 -- Walks the ray past viewmodel parts, non-colliding geometry and invisible blockers.
 -- A hit only counts as cover when it is solid, opaque, and not part of the target.
@@ -901,15 +952,16 @@ do
         for _, t in ipairs(liveTargets) do
             local model = t.model
             local hum = t.hum
-            local hl = chamPool[model] or createCham(model)
+            local entry = chamPool[model] or createCham(model)
+            local hl = entry.highlight
             local eligible = state.esp and model.Parent ~= nil
                 and ((hum == nil) or hum.Health > 0)
                 and not (state.teamCheck and t.owner and t.owner.Team and LocalPlayer.Team
                     and t.owner.Team == LocalPlayer.Team)
             if eligible then
-                if not hl.Enabled then hl.Enabled = true end
+                if hl and not hl.Enabled then hl.Enabled = true end
                 shown += 1
-            elseif hl.Enabled then
+            elseif hl and hl.Enabled then
                 hl.Enabled = false
             end
         end
@@ -1012,13 +1064,9 @@ do
         readGamepad()
         pollGamepadMenu()
 
-        scanClock += dt
         local scanErr = nil
-        if scanClock >= 0.35 then
-            scanClock = 0
-            local okS, errS = pcall(scanTargets)
-            if not okS then scanErr = tostring(errS) end
-        end
+        local okS, errS = pcall(scanTick)
+        if not okS then scanErr = tostring(errS) end
 
         -- each stage isolated: a throw in one never starves the others
         local okR, r1 = pcall(updateRecoil, cam, dt)
