@@ -21,7 +21,7 @@ local DEFAULTS = {
     aimbot = true,
     esp = true,
     noRecoil = true,
-    showFov = true,
+    showFov = false,
     wallCheck = true,
     teamCheck = true,
     aimPart = "Head",
@@ -37,7 +37,7 @@ for k, v in pairs(DEFAULTS) do
 end
 if type(env.Sovereign1State) == "table" then
     for k, v in pairs(env.Sovereign1State) do
-        if type(v) == type(DEFAULTS[k]) then state[k] = v end
+        if k ~= "showFov" and type(v) == type(DEFAULTS[k]) then state[k] = v end
     end
 end
 state.visible = false
@@ -306,18 +306,18 @@ local focusBar = Instance.new("Frame")
 focusBar.Size = UDim2.new(1, -28, 0, 28)
 focusBar.Position = UDim2.fromOffset(14, 84)
 focusBar.BackgroundColor3 = COL_AQUA
-focusBar.BackgroundTransparency = 0.86
+focusBar.BackgroundTransparency = 0.62
 focusBar.BorderSizePixel = 0
-focusBar.ZIndex = 10
+focusBar.ZIndex = 11
 focusBar.Parent = panel
 do
     local c = Instance.new("UICorner")
     c.CornerRadius = UDim.new(0, 6)
     c.Parent = focusBar
     local s = Instance.new("UIStroke")
-    s.Thickness = 1
-    s.Color = COL_AQUA
-    s.Transparency = 0.45
+    s.Thickness = 1.5
+    s.Color = COL_FOAM
+    s.Transparency = 0.15
     s.Parent = focusBar
 end
 
@@ -367,6 +367,7 @@ local function makeToggle(labelText, key)
     local ctrl = {
         kind = "toggle",
         key = key,
+        label = labelText,
         y = y,
         value = value,
         toggle = function()
@@ -464,6 +465,7 @@ local function makeSlider(labelText, key, minVal, maxVal, step, unit)
     local ctrl = {
         kind = "slider",
         key = key,
+        label = labelText,
         y = y,
         min = minVal,
         max = maxVal,
@@ -522,7 +524,7 @@ footer.BackgroundTransparency = 1
 footer.Size = UDim2.new(1, -40, 0, 28)
 footer.Position = UDim2.fromOffset(20, 532)
 footer.Font = Enum.Font.Gotham
-footer.Text = "F2 menu  ·  RMB / RT aim  ·  D-pad + A on controller"
+footer.Text = "F2 menu  ·  arrows + Enter  ·  RMB / RT aim  ·  D-pad + A"
 footer.TextSize = 10
 footer.TextXAlignment = Enum.TextXAlignment.Left
 footer.TextColor3 = COL_MUTED
@@ -569,12 +571,17 @@ end
 
 -- ---------------------------------------------------------------- input state
 local pendX, pendY = 0, 0
-local function isGamepadDown(key)
+local padState = {}
+
+local function readGamepad()
     local ok, list = pcall(function()
         return UserInputService:GetGamepadState(Enum.UserInputType.Gamepad1)
     end)
-    if not ok or not list then return false end
-    for _, obj in ipairs(list) do
+    padState = (ok and list) or {}
+end
+
+local function padDown(key)
+    for _, obj in ipairs(padState) do
         if obj.KeyCode == key and obj.UserInputState == Enum.UserInputState.Begin then
             return true
         end
@@ -582,12 +589,8 @@ local function isGamepadDown(key)
     return false
 end
 
-local function getGamepadLook()
-    local ok, list = pcall(function()
-        return UserInputService:GetGamepadState(Enum.UserInputType.Gamepad1)
-    end)
-    if not ok or not list then return 0, 0 end
-    for _, obj in ipairs(list) do
+local function padLook()
+    for _, obj in ipairs(padState) do
         if obj.KeyCode == Enum.KeyCode.Thumbstick2 then
             local p = obj.Position
             -- deadzone kills stick drift feeding the recoil learner
@@ -633,39 +636,93 @@ local mouseUpConn = UserInputService.InputEnded:Connect(function(input)
 end)
 addCleanup(function() mouseUpConn:Disconnect() end)
 
+local navActions = {
+    up = function()
+        state.focus -= 1
+        refreshFocus()
+    end,
+    down = function()
+        state.focus += 1
+        refreshFocus()
+    end,
+    less = function()
+        local ctrl = controls[state.focus]
+        if ctrl.kind == "slider" then ctrl.nudge(-1) else ctrl.toggle() end
+    end,
+    more = function()
+        local ctrl = controls[state.focus]
+        if ctrl.kind == "slider" then ctrl.nudge(1) else ctrl.toggle() end
+    end,
+}
+
 local keyConn = UserInputService.InputBegan:Connect(function(input)
-    if input.KeyCode == Enum.KeyCode.F2 or
-       input.KeyCode == Enum.KeyCode.ButtonStart or
-       input.KeyCode == Enum.KeyCode.ButtonSelect then
+    if input.KeyCode == Enum.KeyCode.F2 then
         state.visible = not state.visible
-        gui.Enabled = true
         panel.Visible = state.visible
         refreshFocus()
-    elseif input.KeyCode == Enum.KeyCode.F3 or input.KeyCode == Enum.KeyCode.ButtonY then
+    elseif input.KeyCode == Enum.KeyCode.F3 then
         state.aimToggle = not state.aimToggle
-    elseif state.visible and input.KeyCode == Enum.KeyCode.ButtonB then
-        state.visible = false
-        panel.Visible = false
     elseif state.visible then
-        if input.KeyCode == Enum.KeyCode.ButtonDPadUp then
-            state.focus = state.focus - 1
-            refreshFocus()
-        elseif input.KeyCode == Enum.KeyCode.ButtonDPadDown then
-            state.focus = state.focus + 1
-            refreshFocus()
-        elseif input.KeyCode == Enum.KeyCode.ButtonDPadLeft then
-            local ctrl = controls[state.focus]
-            if ctrl.kind == "slider" then ctrl.nudge(-1) else ctrl.toggle() end
-        elseif input.KeyCode == Enum.KeyCode.ButtonDPadRight then
-            local ctrl = controls[state.focus]
-            if ctrl.kind == "slider" then ctrl.nudge(1) else ctrl.toggle() end
-        elseif input.KeyCode == Enum.KeyCode.ButtonA then
-            local ctrl = controls[state.focus]
-            if ctrl.kind == "slider" then ctrl.nudge(1) else ctrl.toggle() end
+        if input.KeyCode == Enum.KeyCode.Up then
+            navActions.up()
+        elseif input.KeyCode == Enum.KeyCode.Down then
+            navActions.down()
+        elseif input.KeyCode == Enum.KeyCode.Left then
+            navActions.less()
+        elseif input.KeyCode == Enum.KeyCode.Right or
+               input.KeyCode == Enum.KeyCode.Return or
+               input.KeyCode == Enum.KeyCode.Enter or
+               input.KeyCode == Enum.KeyCode.Space then
+            navActions.more()
+        elseif input.KeyCode == Enum.KeyCode.Escape then
+            state.visible = false
+            panel.Visible = false
         end
     end
 end)
 addCleanup(function() keyConn:Disconnect() end)
+
+local prevPad = {}
+local PAD_BUTTONS = {
+    { name = "Start",  code = Enum.KeyCode.ButtonStart },
+    { name = "Select", code = Enum.KeyCode.ButtonSelect },
+    { name = "Y",      code = Enum.KeyCode.ButtonY },
+    { name = "B",      code = Enum.KeyCode.ButtonB },
+    { name = "Up",     code = Enum.KeyCode.ButtonDPadUp },
+    { name = "Down",   code = Enum.KeyCode.ButtonDPadDown },
+    { name = "Left",   code = Enum.KeyCode.ButtonDPadLeft },
+    { name = "Right",  code = Enum.KeyCode.ButtonDPadRight },
+    { name = "A",      code = Enum.KeyCode.ButtonA },
+}
+
+local function pollGamepadMenu()
+    for _, item in ipairs(PAD_BUTTONS) do
+        local down = padDown(item.code)
+        if down and not prevPad[item.name] then
+            if item.name == "Start" or item.name == "Select" then
+                state.visible = not state.visible
+                panel.Visible = state.visible
+                refreshFocus()
+            elseif item.name == "Y" then
+                state.aimToggle = not state.aimToggle
+            elseif state.visible then
+                if item.name == "B" then
+                    state.visible = false
+                    panel.Visible = false
+                elseif item.name == "Up" then
+                    navActions.up()
+                elseif item.name == "Down" then
+                    navActions.down()
+                elseif item.name == "Left" then
+                    navActions.less()
+                elseif item.name == "Right" or item.name == "A" then
+                    navActions.more()
+                end
+            end
+        end
+        prevPad[item.name] = down
+    end
+end
 
 hideBtn.MouseButton1Click:Connect(function()
     state.visible = false
@@ -810,14 +867,17 @@ do
             return
         end
 
-        local gsx, gsy = getGamepadLook()
+        readGamepad()
+        pollGamepadMenu()
+
+        local gsx, gsy = padLook()
         local mx = pendX + gsx * 900 * dt
         -- stick up is +Y while mouse up is -Delta.Y; invert to share one learner
         local my = pendY - gsy * 900 * dt
         pendX, pendY = 0, 0
 
-        local padAim = isGamepadDown(Enum.KeyCode.ButtonR2) or isGamepadDown(Enum.KeyCode.ButtonR3)
-        local padFire = padAim or isGamepadDown(Enum.KeyCode.ButtonL2)
+        local padAim = padDown(Enum.KeyCode.ButtonR2) or padDown(Enum.KeyCode.ButtonR3)
+        local padFire = padAim or padDown(Enum.KeyCode.ButtonL2)
         local kbmAim = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
         local kbmFire = kbmAim or UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
         local aimActive = kbmAim or padAim or state.aimToggle
@@ -888,10 +948,15 @@ do
         end
 
         updateEsp(cam)
-        statusLabel.Text = target
-            and ("LOCK: " .. target.player.Name)
-            or (state.aimbot and "SCANNING" or "AIMBOT OFF")
-        statusLabel.TextColor3 = target and COL_FOAM or COL_AQUA
+        if state.visible then
+            statusLabel.Text = "FOCUS: " .. controls[state.focus].label
+            statusLabel.TextColor3 = COL_FOAM
+        else
+            statusLabel.Text = target
+                and ("LOCK: " .. target.player.Name)
+                or (state.aimbot and "SCANNING" or "AIMBOT OFF")
+            statusLabel.TextColor3 = target and COL_FOAM or COL_AQUA
+        end
     end
 
     RunService:BindToRenderStep("Sovereign1", Enum.RenderPriority.Camera.Value + 1, onRender)
